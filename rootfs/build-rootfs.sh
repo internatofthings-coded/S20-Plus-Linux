@@ -8,14 +8,15 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 KERNEL_IMAGE="${NAOMI_KERNEL_IMAGE:?Set NAOMI_KERNEL_IMAGE to ARM64 kernel Image}"
 MODULES_TAR="${NAOMI_MODULES_TAR:?Set NAOMI_MODULES_TAR to compiled modules .tar.gz}"
-KREL="${NAOMI_KERNEL_RELEASE:?Set NAOMI_KERNEL_RELEASE (e.g. 6.12.119-naomi056-g713a068dcdc3)}"
+KREL="${NAOMI_KERNEL_RELEASE:?Set NAOMI_KERNEL_RELEASE (e.g. 6.12.119-naomi056-public)}"
 DEBIAN_POOL="${NAOMI_DEBIAN_POOL:?Set NAOMI_DEBIAN_POOL to directory of verified Debian 13 base .debs}"
-WIFI_POOL="${NAOMI_WIFI_POOL:-}"
+WIFI_POOL="${NAOMI_WIFI_POOL:-$DEBIAN_POOL}"
 BOOTSTRAP_TAR="${NAOMI_BOOTSTRAP_TAR:?Set NAOMI_BOOTSTRAP_TAR to verified Debian 13 stage-1 bootstrap.tar}"
+UINPUT_FILTER_SO="${NAOMI_UINPUT_FILTER_SO:-}"
 OUT_DIR="${NAOMI_OUT_DIR:-$REPO_ROOT/build/rootfs}"
 
 mkdir -p "$OUT_DIR"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/naomi-rootfs-build.XXXXXXXXXX")"
+WORK="$(mktemp -d "${OUT_DIR}/.naomi-rootfs-build.XXXXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK"/{stage/debs,stage/overlay}
@@ -24,17 +25,17 @@ echo "[rootfs] [1/6] Verifying allowlisted Debian 13 .deb package SHA-256 checks
 (cd "$DEBIAN_POOL" && sha256sum -c "$REPO_ROOT/rootfs/packages/debian-trixie-base.sha256" --quiet)
 echo "[rootfs] Base Debian 13 package pool verified (100% SHA-256 match)."
 
-# Copy ONLY allowlisted packages from the verified manifest
+# Copy ONLY allowlisted packages from the verified manifest (flat into stage/debs)
 while read -r _hash fname; do
     [ -n "$fname" ] || continue
-    cp -f "$DEBIAN_POOL/$fname" "$WORK/stage/debs/$fname"
+    cp -f "$DEBIAN_POOL/$fname" "$WORK/stage/debs/$(basename "$fname")"
 done < "$REPO_ROOT/rootfs/packages/debian-trixie-base.sha256"
 
 if [ -n "$WIFI_POOL" ] && [ -d "$WIFI_POOL" ]; then
     (cd "$WIFI_POOL" && sha256sum -c "$REPO_ROOT/rootfs/packages/debian-trixie-wifi.sha256" --quiet)
     while read -r _hash fname; do
         [ -n "$fname" ] || continue
-        cp -f "$WIFI_POOL/$fname" "$WORK/stage/debs/$fname"
+        cp -f "$WIFI_POOL/$fname" "$WORK/stage/debs/$(basename "$fname")"
     done < "$REPO_ROOT/rootfs/packages/debian-trixie-wifi.sha256"
     echo "[rootfs] Wi-Fi Debian 13 package pool verified and staged."
 fi
@@ -42,6 +43,12 @@ fi
 cp -f "$BOOTSTRAP_TAR" "$WORK/stage/bootstrap-stage1.tar"
 cp -f "$MODULES_TAR" "$WORK/stage/modules.tar.gz"
 cp -a "$REPO_ROOT/rootfs/overlay/." "$WORK/stage/overlay/"
+
+if [ -n "$UINPUT_FILTER_SO" ] && [ -f "$UINPUT_FILTER_SO" ]; then
+    mkdir -p "$WORK/stage/overlay/usr/local/lib/naomi"
+    cp -f "$UINPUT_FILTER_SO" "$WORK/stage/overlay/usr/local/lib/naomi/libnaomi_uinput_filter.so"
+    echo "[rootfs] Staged ARM64 N-005 uinput compatibility shim: libnaomi_uinput_filter.so"
+fi
 
 echo "[rootfs] [2/6] Building clean QEMU builder initramfs from Debian 13 packages..."
 cat > "$WORK/qemu-builder-init" <<'INITEOF'
@@ -124,25 +131,38 @@ mkdir -p "/mnt/root/lib/modules/\$KREL"
 /usr/bin/tar --numeric-owner -xzf /mnt/stage/modules.tar.gz -C "/mnt/root/lib/modules/\$KREL"
 chroot /mnt/root depmod -a "\$KREL"
 
-echo "[vm] [4/6] Applying clean public Naomi Linux overlay and security hardening..."
+echo "[vm] [4/6] Applying clean public Naomi Linux overlay, security & usability configs..."
 cp -r --no-preserve=ownership,mode /mnt/stage/overlay/. /mnt/root/
-chown -R 0:0 /mnt/root/etc/hostname /mnt/root/etc/hosts /mnt/root/etc/apt/sources.list.d \
+chown -R 0:0 \
+    /mnt/root/etc/hostname /mnt/root/etc/hosts /mnt/root/etc/apt/sources.list.d \
+    /mnt/root/etc/naomi /mnt/root/etc/profile.d \
     /mnt/root/etc/ssh/sshd_config.d /mnt/root/etc/sysctl.d /mnt/root/etc/nftables.conf \
     /mnt/root/etc/systemd/journald.conf.d /mnt/root/etc/systemd/network \
     /mnt/root/etc/systemd/logind.conf.d /mnt/root/etc/udev/rules.d \
+    /mnt/root/etc/systemd/system/nftables.service.d \
     /mnt/root/etc/systemd/system/naomi-*.service /mnt/root/etc/systemd/system/naomi-*.timer \
-    /mnt/root/usr/local/sbin/naomi-*
+    /mnt/root/usr/local/bin/naomi-* /mnt/root/usr/local/sbin/naomi-*
+if [ -d /mnt/root/usr/local/lib/naomi ]; then
+    chown -R 0:0 /mnt/root/usr/local/lib/naomi
+    chmod 0755 /mnt/root/usr/local/lib/naomi
+    chmod 0755 /mnt/root/usr/local/lib/naomi/*.so 2>/dev/null || true
+fi
 
-chmod 0644 /mnt/root/etc/hostname /mnt/root/etc/hosts /mnt/root/etc/apt/sources.list.d/debian.sources \
+chmod 0644 \
+    /mnt/root/etc/hostname /mnt/root/etc/hosts /mnt/root/etc/apt/sources.list.d/debian.sources \
+    /mnt/root/etc/naomi/display.conf \
+    /mnt/root/etc/profile.d/20-naomi-tty-layout.sh \
+    /mnt/root/etc/profile.d/99-naomi-motd.sh \
     /mnt/root/etc/ssh/sshd_config.d/90-naomi-hardening.conf \
     /mnt/root/etc/sysctl.d/90-naomi-security.conf \
     /mnt/root/etc/systemd/journald.conf.d/10-naomi-bounded.conf \
     /mnt/root/etc/systemd/network/10-usb0-recovery.network \
     /mnt/root/etc/systemd/logind.conf.d/10-naomi-powerkey.conf \
     /mnt/root/etc/udev/rules.d/99-naomi-uinput.rules \
+    /mnt/root/etc/systemd/system/nftables.service.d/10-before-network.conf \
     /mnt/root/etc/systemd/system/naomi-*.service /mnt/root/etc/systemd/system/naomi-*.timer
 chmod 0600 /mnt/root/etc/nftables.conf
-chmod 0755 /mnt/root/usr/local/sbin/naomi-*
+chmod 0755 /mnt/root/usr/local/bin/naomi-* /mnt/root/usr/local/sbin/naomi-*
 
 cat > /mnt/root/etc/fstab <<'FSTABEOF'
 # Naomi Linux Public Edition fstab
@@ -151,7 +171,7 @@ tmpfs             /tmp  tmpfs  defaults,nosuid,nodev,mode=1777     0  0
 FSTABEOF
 chmod 0644 /mnt/root/etc/fstab
 
-# Create non-root user 'naomi' with LOCKED password (SSH key-only authentication; zero default passwords)
+# Create non-root user 'naomi' with LOCKED password (zero default passwords; SSH key-only)
 if ! chroot /mnt/root id naomi >/dev/null 2>&1; then
     chroot /mnt/root useradd -m -u 1000 -U -s /bin/bash -G sudo,adm,systemd-journal naomi
 fi
@@ -162,10 +182,13 @@ chown 1000:1000 /mnt/root/home/naomi /mnt/root/home/naomi/.ssh
 chmod 0750 /mnt/root/home/naomi
 chmod 0700 /mnt/root/home/naomi/.ssh
 
-# Create dedicated unprivileged buffyboard group for /dev/uinput isolation
+# Create dedicated unprivileged buffyboard system user & group for /dev/uinput isolation
 chroot /mnt/root groupadd -r buffyboard 2>/dev/null || true
+if ! chroot /mnt/root id buffyboard >/dev/null 2>&1; then
+    chroot /mnt/root useradd -r -g buffyboard -G video -s /usr/sbin/nologin -d /nonexistent buffyboard
+fi
 
-# Remove any build-time SSH host keys & empty /etc/machine-id for first-boot generation
+# Remove any build-time SSH host keys & empty /etc/machine-id for per-device first-boot generation
 rm -f /mnt/root/etc/ssh/ssh_host_*_key /mnt/root/etc/ssh/ssh_host_*_key.pub
 : > /mnt/root/etc/machine-id
 chmod 0444 /mnt/root/etc/machine-id
@@ -173,15 +196,23 @@ chmod 0444 /mnt/root/etc/machine-id
 mkdir -p /mnt/root/var/log/journal
 chroot /mnt/root systemd-tmpfiles --create /usr/lib/tmpfiles.d/systemd.conf 2>/dev/null || true
 
-# Enable only required services (no unnecessary listeners)
+# Enable required security & hardware services (default-deny nftables BEFORE networking)
 chroot /mnt/root systemctl set-default multi-user.target
+chroot /mnt/root systemctl enable nftables.service
 chroot /mnt/root systemctl enable systemd-networkd.service
 chroot /mnt/root systemctl enable systemd-timesyncd.service
 chroot /mnt/root systemctl enable ssh.service
 chroot /mnt/root systemctl enable naomi-firstboot.service
+chroot /mnt/root systemctl enable naomi-usb-gadget.service
+chroot /mnt/root systemctl enable naomi-ttygs0.service
+chroot /mnt/root systemctl enable naomi-display.service
+chroot /mnt/root systemctl enable naomi-onboarding.service
 chroot /mnt/root systemctl enable naomi-oled.service
 chroot /mnt/root systemctl enable naomi-powerkeyd.service
+chroot /mnt/root systemctl enable naomi-buffyboard.service
 chroot /mnt/root systemctl enable naomi-health.timer
+# Mask stock serial-getty@ttyGS0 so battery-only boot can NEVER block waiting for USB host
+chroot /mnt/root systemctl mask serial-getty@ttyGS0.service 2>/dev/null || true
 chroot /mnt/root systemctl disable systemd-networkd-wait-online.service 2>/dev/null || true
 chroot /mnt/root systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true
 
@@ -193,13 +224,16 @@ NAOMI_KERNEL_RELEASE=\${KREL}
 MARKEOF
 chmod 0644 /mnt/root/etc/naomi-rootfs-ready
 
-echo "[vm] [5/6] Validating sshd configuration syntax..."
+echo "[vm] [5/6] Validating sshd, nftables ruleset, and adaptive MOTD inside ARM64 chroot..."
 chroot /mnt/root sh -eu -c '
     ssh-keygen -q -t ed25519 -N "" -f /tmp/test_host_key
     sshd -t -o HostKey=/tmp/test_host_key
     rm -f /tmp/test_host_key /tmp/test_host_key.pub
+    nft -c -f /etc/nftables.conf
+    /usr/local/bin/naomi-motd --mono --width 42 >/dev/null
+    /usr/local/sbin/naomi-display-ctl --status >/dev/null
 '
-echo "[vm] sshd -t PASS."
+echo "[vm] sshd -t, nft -c, naomi-motd, and naomi-display-ctl PASS."
 
 echo "[vm] [6/6] Exporting reproducible compressed rootfs tarball..."
 umount /mnt/root/dev/pts /mnt/root/dev /mnt/root/sys /mnt/root/proc
@@ -223,13 +257,13 @@ sync
 VMEOF
 chmod 0755 "$WORK/stage/vm-build.sh"
 
-echo "[rootfs] [3/6] Creating sparse ext4 build images (target 1536M, stage 384M, export 512M)..."
+echo "[rootfs] [3/6] Creating sparse ext4 build images (target 1792M, stage 512M, export 512M)..."
 ROOTFS_EXT4="$OUT_DIR/naomi-linux-debian13-arm64.ext4"
 rm -f "$ROOTFS_EXT4"
-truncate -s 1536M "$ROOTFS_EXT4"
+truncate -s 1792M "$ROOTFS_EXT4"
 mke2fs -q -t ext4 -L naomi-root -m 1 "$ROOTFS_EXT4"
 
-truncate -s 384M "$WORK/stage.ext4"
+truncate -s 512M "$WORK/stage.ext4"
 mke2fs -q -t ext4 -L naomi-stage -d "$WORK/stage" "$WORK/stage.ext4"
 
 truncate -s 512M "$WORK/out.ext4"

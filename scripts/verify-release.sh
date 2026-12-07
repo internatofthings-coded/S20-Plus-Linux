@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify a Naomi Linux release directory (checksums, boot image AVB footer, secret scan).
+# Verify a Naomi Linux release directory (checksums, boot & recovery AVB footers, asset limits, secret scan).
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -14,11 +14,16 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 echo "[verify] 1. Verifying SHA256SUMS.txt..."
 (cd "$REL_DIR" && sha256sum -c SHA256SUMS.txt)
 
-echo "[verify] 2. Verifying Android boot v2 AVB hash footer..."
+echo "[verify] 2. Verifying Android boot v2 AVB hash footers..."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ln -sf "$REL_DIR/naomi-linux-sm-g985f-boot.img" "$TMP/boot.img"
 avbtool verify_image --image "$TMP/boot.img"
+if [ -f "$REL_DIR/naomi-linux-sm-g985f-recovery.img" ]; then
+    rm -f "$TMP/boot.img"
+    ln -sf "$REL_DIR/naomi-linux-sm-g985f-recovery.img" "$TMP/boot.img"
+    avbtool verify_image --image "$TMP/boot.img"
+fi
 
 echo "[verify] 3. Checking GitHub Releases 2 GiB single-asset size constraint..."
 for f in "$REL_DIR"/*; do

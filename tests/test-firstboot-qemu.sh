@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# End-to-end QEMU ARM64 first-boot test of Naomi Linux rootfs + Boot-056 kernel + clean initramfs.
-# Verifies: initramfs switch_root via LABEL=naomi-root, systemd boot, fresh machine-id,
-# fresh Ed25519 SSH host key generation, locked root/naomi passwords, and runtime sysctl hardening.
+# End-to-end QEMU ARM64 first-boot qualification of Naomi Linux rootfs + Boot-056 kernel + clean initramfs.
+# Verifies:
+#   - initramfs switch_root via LABEL=naomi-root
+#   - systemd boot without ttyGS0 blocking (battery-only / no-UDC behavior)
+#   - fresh 32-char /etc/machine-id & fresh 0600 Ed25519 SSH host key
+#   - locked root/naomi passwords (zero default passwords)
+#   - runtime sysctl hardening (sysrq=0, dmesg_restrict=1, kptr_restrict=1)
+#   - active default-deny inbound nftables firewall ruleset (policy drop)
+#   - adaptive MOTD, display-ctl, onboarding status, and ARM64 LD_PRELOAD uinput filter loadability
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -13,13 +19,12 @@ KERNEL_IMG="$1"
 INITRAMFS="$2"
 SRC_EXT4="$3"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/naomi-firstboot-test.XXXXXXXXXX")"
+WORK_BASE="$(dirname "$SRC_EXT4")"
+WORK="$(mktemp -d "${WORK_BASE}/.naomi-firstboot-test.XXXXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-# Copy ext4 image (using CoW reflink if on Btrfs) so test is non-destructive
 cp --reflink=auto "$SRC_EXT4" "$WORK/test-root.ext4"
 
-# Inject a temporary oneshot verification service into the test copy only
 cat > "$WORK/naomi-qemu-verify.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -47,6 +52,33 @@ NAOMI_PW="$(awk -F: '$1=="naomi"{print $2}' /etc/shadow)"
 case "$ROOT_PW" in '!'*|'*'*) ;; *) echo "FAIL: root password unlocked"; exit 1 ;; esac
 case "$NAOMI_PW" in '!'*|'*'*) ;; *) echo "FAIL: naomi password unlocked"; exit 1 ;; esac
 
+# Verify default-deny inbound nftables firewall is loaded and active in kernel
+NFT_OUT="$(nft list ruleset)"
+echo "$NFT_OUT" | grep -q 'table inet naomi_filter' || { echo "FAIL: naomi_filter nftables table missing"; exit 1; }
+echo "$NFT_OUT" | grep -q 'policy drop;' || { echo "FAIL: nftables input policy drop missing"; exit 1; }
+echo "NFTABLES_ACTIVE: table inet naomi_filter (policy drop)"
+
+# Verify non-blocking ttyGS0 supervisor parked cleanly without blocking boot
+TTYGS0_ST="$(/usr/local/sbin/naomi-ttygs0-getty.py --once | tail -n 1)"
+echo "TTYGS0_ONCE_STATE=$TTYGS0_ST"
+case "$TTYGS0_ST" in parked:*) ;; *) echo "FAIL: unexpected ttyGS0 state $TTYGS0_ST"; exit 1 ;; esac
+
+# Verify ARM64 LD_PRELOAD uinput filter loads cleanly into glibc dynamic linker
+LD_PRELOAD=/usr/local/lib/naomi/libnaomi_uinput_filter.so /bin/true
+echo "UINPUT_FILTER_LD_PRELOAD: OK"
+
+# Verify adaptive MOTD, display-ctl, and onboarding status run cleanly
+/usr/local/bin/naomi-motd --mono --width 78
+/usr/local/bin/naomi-motd --mono --width 38 >/dev/null
+/usr/local/sbin/naomi-display-ctl --status
+/usr/local/sbin/naomi-setup --status
+
+# Verify kernel module matching (modinfo boros_oled)
+KVER="$(uname -r)"
+MOD_VERMAGIC="$(modinfo -F vermagic boros_oled)"
+echo "KERNEL_RELEASE=$KVER BOROS_OLED_VERMAGIC=$MOD_VERMAGIC"
+echo "$MOD_VERMAGIC" | grep -q "$KVER" || { echo "FAIL: boros_oled vermagic mismatch"; exit 1; }
+
 echo "=== NAOMI_QEMU_FIRSTBOOT_VERIFY_PASS ==="
 systemctl poweroff --force --force
 EOF
@@ -54,7 +86,7 @@ EOF
 cat > "$WORK/naomi-qemu-verify.service" <<'EOF'
 [Unit]
 Description=Temporary QEMU First-Boot Self-Verification
-After=naomi-firstboot.service ssh.service
+After=naomi-firstboot.service ssh.service nftables.service naomi-ttygs0.service
 
 [Service]
 Type=oneshot
@@ -86,10 +118,10 @@ timeout 180 qemu-system-aarch64 \
     </dev/null > "$LOG" 2>&1 || true
 
 grep -q "NAOMI_QEMU_FIRSTBOOT_VERIFY_PASS" "$LOG" || {
-    echo "FIRSTBOOT_QEMU_FAIL — last 60 lines of QEMU log:" >&2
-    tail -n 60 "$LOG" >&2
+    echo "FIRSTBOOT_QEMU_FAIL — last 80 lines of QEMU log:" >&2
+    tail -n 80 "$LOG" >&2
     exit 1
 }
 
-grep -E 'MACHINE_ID_LEN|SYSCTL|NAOMI_QEMU_FIRSTBOOT_VERIFY' "$LOG"
+grep -E 'MACHINE_ID_LEN|SYSCTL|NFTABLES_ACTIVE|TTYGS0_ONCE_STATE|UINPUT_FILTER_LD_PRELOAD|KERNEL_RELEASE|NAOMI_QEMU_FIRSTBOOT_VERIFY' "$LOG"
 echo "FIRSTBOOT_QEMU_TEST_PASS"

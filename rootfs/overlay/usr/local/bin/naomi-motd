@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Naomi Linux Adaptive MOTD — width-, SSH-, and monochrome-aware system summary.
+
+Displays non-sensitive system health & platform telemetry:
+  - Kernel version & distribution version
+  - CPU info & load average
+  - Memory usage & root storage usage
+  - Battery status & thermal readings (when present)
+  - Network interface summary (no MAC addresses, serials, or machine-id)
+  - System uptime
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def get_distro_info(etc_root: Path) -> str:
+    os_rel = etc_root / "os-release"
+    pretty = "Debian 13 (trixie)"
+    txt = read_text(os_rel)
+    if txt:
+        for line in txt.splitlines():
+            if line.startswith("PRETTY_NAME="):
+                pretty = line.split("=", 1)[1].strip().strip('"')
+                break
+    edition = "Public"
+    nr = read_text(etc_root / "naomi-rootfs-ready")
+    if nr:
+        for line in nr.splitlines():
+            if line.startswith("NAOMI_EDITION="):
+                edition = line.split("=", 1)[1].strip().capitalize()
+    return f"Naomi Linux ({edition}) / {pretty}"
+
+
+def get_cpu_info(proc_root: Path) -> str:
+    cores = os.cpu_count() or 1
+    load = "n/a"
+    la = read_text(proc_root / "loadavg")
+    if la:
+        parts = la.split()
+        if len(parts) >= 3:
+            load = f"{parts[0]} {parts[1]} {parts[2]}"
+    arch = platform.machine() or "arm64"
+    return f"{cores} cores ({arch}), load {load}"
+
+
+def get_mem_info(proc_root: Path) -> str:
+    mi = read_text(proc_root / "meminfo")
+    if not mi:
+        return "n/a"
+    vals: dict[str, int] = {}
+    for line in mi.splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        toks = rest.split()
+        if toks and toks[0].isdigit():
+            vals[k] = int(toks[0])
+    total = vals.get("MemTotal", 0)
+    avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+    if total <= 0:
+        return "n/a"
+    used = max(0, total - avail)
+    pct = int(round((used * 100.0) / total))
+    return f"{used // 1024} / {total // 1024} MiB ({pct}%)"
+
+
+def get_storage_info(mount_path: str = "/") -> str:
+    try:
+        st = os.statvfs(mount_path)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = max(0, total - (st.f_bfree * st.f_frsize))
+        if total <= 0:
+            return "n/a"
+        pct = int(round((used * 100.0) / total))
+        return f"{used / (1024**3):.1f} / {total / (1024**3):.1f} GiB ({pct}%)"
+    except OSError:
+        return "n/a"
+
+
+def get_uptime(proc_root: Path) -> str:
+    raw = read_text(proc_root / "uptime")
+    if not raw:
+        return "n/a"
+    try:
+        secs = int(float(raw.split()[0]))
+    except (ValueError, IndexError):
+        return "n/a"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, _ = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    parts.append(f"{mins}m")
+    return " ".join(parts)
+
+
+def get_battery_info(sysfs_root: Path) -> str:
+    ps_dir = sysfs_root / "class" / "power_supply"
+    if not ps_dir.is_dir():
+        return "n/a"
+    for entry in sorted(ps_dir.iterdir()):
+        if read_text(entry / "type") != "Battery":
+            continue
+        cap = read_text(entry / "capacity")
+        status = read_text(entry / "status") or "Unknown"
+        volt_uv = read_text(entry / "voltage_now")
+        temp_dc = read_text(entry / "temp")
+        extras = []
+        if volt_uv and volt_uv.lstrip("-").isdigit():
+            extras.append(f"{int(volt_uv) / 1_000_000:.2f}V")
+        if temp_dc and temp_dc.lstrip("-").isdigit():
+            extras.append(f"{int(temp_dc) / 10.0:.1f}C")
+        cap_s = f"{cap}%" if cap is not None else "?%"
+        if extras:
+            return f"{cap_s} ({status}, {', '.join(extras)})"
+        return f"{cap_s} ({status})"
+    return "n/a"
+
+
+def get_thermal_info(sysfs_root: Path) -> str:
+    th_dir = sysfs_root / "class" / "thermal"
+    if not th_dir.is_dir():
+        return "n/a"
+    readings: list[tuple[float, str]] = []
+    for tz in sorted(th_dir.glob("thermal_zone*")):
+        t_raw = read_text(tz / "temp")
+        t_name = read_text(tz / "type") or tz.name
+        if t_raw and t_raw.lstrip("-").isdigit():
+            c = int(t_raw) / 1000.0
+            if -40.0 <= c <= 130.0:
+                readings.append((c, t_name))
+    if not readings:
+        return "n/a"
+    readings.sort(key=lambda x: x[0], reverse=True)
+    top = readings[:2]
+    return ", ".join(f"{name} {temp:.1f}C" for temp, name in top)
+
+
+def get_network_info(sysfs_root: Path) -> str:
+    net_dir = sysfs_root / "class" / "net"
+    if not net_dir.is_dir():
+        return "offline"
+    ifaces: list[str] = []
+    for entry in sorted(net_dir.iterdir()):
+        name = entry.name
+        if name == "lo":
+            continue
+        oper = read_text(entry / "operstate") or "unknown"
+        if oper in ("up", "unknown"):
+            ip = ""
+            if shutil.which("ip"):
+                r = subprocess.run(
+                    ["ip", "-4", "-o", "addr", "show", "dev", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    toks = r.stdout.strip().split()
+                    if "inet" in toks:
+                        ip = toks[toks.index("inet") + 1].split("/")[0]
+            if ip:
+                ifaces.append(f"{name}:{ip}")
+            elif oper == "up":
+                ifaces.append(f"{name}:up")
+    return ", ".join(ifaces) if ifaces else "no active links"
+
+
+def detect_width(override: int | None) -> int:
+    if override is not None and override > 0:
+        return override
+    env_cols = os.environ.get("COLUMNS", "").strip()
+    if env_cols.isdigit() and int(env_cols) > 0:
+        return int(env_cols)
+    try:
+        return shutil.get_terminal_size(fallback=(80, 24)).columns
+    except OSError:
+        return 80
+
+
+def use_color(force_mono: bool) -> bool:
+    if force_mono:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    term = os.environ.get("TERM", "")
+    if not term or term in ("dumb", "vt100", "vt102"):
+        return False
+    return sys.stdout.isatty()
+
+
+def fit_line(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    if width <= 3:
+        return text[:width]
+    return text[: width - 3] + "..."
+
+
+def render_motd(
+    width: int,
+    color: bool,
+    sysfs_root: Path,
+    proc_root: Path,
+    etc_root: Path,
+    kernel_override: str | None = None,
+) -> str:
+    c_brand = "\033[1;36m" if color else ""
+    c_key = "\033[1;37m" if color else ""
+    c_dim = "\033[2m" if color else ""
+    c_reset = "\033[0m" if color else ""
+
+    kernel = kernel_override or platform.release()
+    distro = get_distro_info(etc_root)
+    cpu = get_cpu_info(proc_root)
+    mem = get_mem_info(proc_root)
+    disk = get_storage_info("/")
+    batt = get_battery_info(sysfs_root)
+    therm = get_thermal_info(sysfs_root)
+    net = get_network_info(sysfs_root)
+    uptime = get_uptime(proc_root)
+    session = "SSH" if os.environ.get("SSH_CONNECTION") else "Local"
+
+    rows = [
+        ("OS", distro),
+        ("Kernel", kernel),
+        ("Uptime", f"{uptime} ({session})"),
+        ("CPU", cpu),
+        ("Memory", mem),
+        ("Storage", disk),
+        ("Battery", batt),
+        ("Thermal", therm),
+        ("Network", net),
+    ]
+
+    lines: list[str] = []
+    if width >= 78:
+        rule = "=" * min(width, 78)
+        lines.append(f"{c_brand}{rule}{c_reset}")
+        lines.append(f"{c_brand}  NAOMI LINUX  {c_reset}{c_dim}| Samsung Galaxy S20+ (SM-G985F / Exynos 990){c_reset}")
+        lines.append(f"{c_brand}{rule}{c_reset}")
+        for k, v in rows:
+            val_w = max(10, min(width, 78) - 12)
+            lines.append(f"  {c_key}{k:<8}{c_reset}: {fit_line(v, val_w)}")
+        lines.append(f"{c_dim}{'-' * min(width, 78)}{c_reset}")
+    elif width >= 50:
+        rule = "-" * width
+        lines.append(f"{c_brand}{fit_line('NAOMI LINUX (SM-G985F / Exynos 990)', width)}{c_reset}")
+        lines.append(f"{c_dim}{rule}{c_reset}")
+        for k, v in rows:
+            val_w = max(10, width - 10)
+            lines.append(f"{c_key}{k:<7}{c_reset}: {fit_line(v, val_w)}")
+        lines.append(f"{c_dim}{rule}{c_reset}")
+    else:
+        # Narrow portrait terminal (<50 cols)
+        rule = "-" * width
+        lines.append(f"{c_brand}{fit_line('NAOMI LINUX (SM-G985F)', width)}{c_reset}")
+        lines.append(f"{c_dim}{rule}{c_reset}")
+        short_map = {
+            "OS": "OS",
+            "Kernel": "Kern",
+            "Uptime": "Up",
+            "CPU": "CPU",
+            "Memory": "Mem",
+            "Storage": "Disk",
+            "Battery": "Bat",
+            "Thermal": "Tmp",
+            "Network": "Net",
+        }
+        for k, v in rows:
+            sk = short_map[k]
+            val_w = max(6, width - len(sk) - 2)
+            lines.append(f"{c_key}{sk}{c_reset}: {fit_line(v, val_w)}")
+        lines.append(f"{c_dim}{rule}{c_reset}")
+
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Naomi Linux adaptive MOTD")
+    ap.add_argument("--width", type=int, default=None)
+    ap.add_argument("--mono", action="store_true", help="Disable ANSI color codes")
+    ap.add_argument("--sysfs", type=Path, default=Path("/sys"))
+    ap.add_argument("--proc", type=Path, default=Path("/proc"))
+    ap.add_argument("--etc", type=Path, default=Path("/etc"))
+    ap.add_argument("--kernel", default=None)
+    args = ap.parse_args()
+
+    width = detect_width(args.width)
+    color = use_color(args.mono)
+    sys.stdout.write(render_motd(width, color, args.sysfs, args.proc, args.etc, args.kernel))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

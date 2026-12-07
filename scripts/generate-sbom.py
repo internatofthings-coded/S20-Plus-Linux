@@ -51,8 +51,15 @@ def main() -> int:
             "name": "uniLoader",
             "version": "0bd1dd1+y2s",
             "licenses": [{"license": {"id": "GPL-2.0-only"}}],
-            "purl": "pkg:github/SoMainline/uniLoader@0bd1dd1",
+            "purl": "pkg:github/ivoszbg/uniLoader@0bd1dd1",
             "description": "ARM64 chain-loader packaging kernel Image, DTB, and initramfs",
+        },
+        {
+            "type": "library",
+            "name": "naomi-uinput-filter",
+            "version": args.version,
+            "licenses": [{"license": {"id": "MIT"}}],
+            "description": "Userspace N-005 /dev/uinput OSK capability compatibility shim (libnaomi_uinput_filter.so)",
         },
     ]
 

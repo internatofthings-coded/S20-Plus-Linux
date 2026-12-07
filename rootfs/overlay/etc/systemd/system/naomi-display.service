@@ -1,0 +1,15 @@
+[Unit]
+Description=Naomi Linux Console Font, Orientation & OSK Viewport Setup
+ConditionPathExists=/dev/fb0
+After=systemd-vconsole-setup.service local-fs.target
+Before=getty@tty1.service naomi-onboarding.service naomi-buffyboard.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/naomi-display-ctl --apply
+RemainAfterExit=yes
+MemoryAccounting=yes
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target

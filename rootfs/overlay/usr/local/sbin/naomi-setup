@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Naomi Linux First-Boot Onboarding & Configuration Utility
+# Configures local user, console password, optional SSH key, hostname, display font,
+# and reports networking & optional BCM4375 Wi-Fi firmware status.
+# Safe to run on local console (tty1) before networking is configured.
+set -euo pipefail
+
+STATE_DIR="/var/lib/naomi"
+DONE_MARKER="${STATE_DIR}/onboarding-done"
+NAOMI_INFO="/etc/naomi-rootfs-ready"
+
+log()  { printf '[naomi-setup] %s\n' "$*"; }
+warn() { printf '[naomi-setup] WARNING: %s\n' "$*" >&2; }
+
+valid_username() {
+    case "$1" in
+        ''|root|*[!a-z0-9_-]*|[0-9]*|-*) return 1 ;;
+        *) [ "${#1}" -le 32 ] ;;
+    esac
+}
+
+valid_hostname() {
+    case "$1" in
+        ''|-*|*-|*[!a-z0-9-]*) return 1 ;;
+        *) [ "${#1}" -le 63 ] ;;
+    esac
+}
+
+show_status() {
+    echo "=== Naomi Linux Onboarding Status ==="
+    if [ -f "$DONE_MARKER" ]; then
+        echo "  Onboarding:  complete ($(cat "$DONE_MARKER"))"
+    else
+        echo "  Onboarding:  pending (run: sudo naomi-setup)"
+    fi
+    echo "  Hostname:    $(cat /etc/hostname 2>/dev/null || hostname)"
+    if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
+        echo "  SSH HostKey: present"
+    else
+        echo "  SSH HostKey: pending first-boot generation"
+    fi
+    if [ -f /lib/firmware/brcm/brcmfmac4375-pcie.bin ] && [ -f /lib/firmware/brcm/brcmfmac4375-pcie.txt ]; then
+        echo "  Wi-Fi FW:    installed (/lib/firmware/brcm/)"
+    else
+        echo "  Wi-Fi FW:    not installed (extract from your own SM-G985F stock vendor)"
+    fi
+}
+
+if [ "${1:-}" = "--status" ]; then
+    show_status
+    exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: naomi-setup must be run as root (try: sudo naomi-setup)" >&2
+    exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+chmod 0755 "$STATE_DIR"
+
+clear 2>/dev/null || true
+cat <<'BANNER'
+========================================
+  NAOMI LINUX — FIRST-BOOT SETUP
+  Samsung Galaxy S20+ (SM-G985F / y2s)
+========================================
+
+Security policy:
+  - No default passwords exist on this image.
+  - root login is password-locked; SSH enforces key-only authentication.
+  - Default-deny inbound nftables firewall is enabled before networking.
+
+BANNER
+
+# 1. Username creation / selection
+DEFAULT_USER="naomi"
+TARGET_USER=""
+while [ -z "$TARGET_USER" ]; do
+    printf 'Local admin username [%s]: ' "$DEFAULT_USER"
+    IFS= read -r inp || inp=""
+    inp="${inp:-$DEFAULT_USER}"
+    if valid_username "$inp"; then
+        TARGET_USER="$inp"
+    else
+        warn "Use lowercase letters, digits, '-' or '_' (start with a letter, not 'root')."
+    fi
+done
+
+if ! id "$TARGET_USER" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo,adm,systemd-journal "$TARGET_USER"
+    passwd -l "$TARGET_USER" >/dev/null
+    log "Created user '${TARGET_USER}' (groups: sudo, adm, systemd-journal)"
+else
+    usermod -aG sudo,adm,systemd-journal "$TARGET_USER" 2>/dev/null || true
+    log "Using existing user '${TARGET_USER}'"
+fi
+
+# 2. Local console authentication (explicit user-chosen password; SSH stays key-only)
+printf '\nSet a local console password for "%s" (required for tty1 login & sudo).\n' "$TARGET_USER"
+printf 'Note: OpenSSH remains strictly key-only (PasswordAuthentication no).\n'
+while true; do
+    if passwd "$TARGET_USER"; then
+        break
+    fi
+    warn "Password update did not succeed; please try again."
+done
+
+# 3. Optional SSH public-key enrollment
+printf '\nEnroll an SSH public key for "%s"? [y/N]: ' "$TARGET_USER"
+IFS= read -r ans_ssh || ans_ssh=""
+case "$ans_ssh" in
+    y|Y|yes|YES)
+        printf 'Enter path to .pub file OR paste one ssh-ed25519/ssh-rsa line: '
+        IFS= read -r key_in || key_in=""
+        if [ -n "$key_in" ]; then
+            TMPK="$(mktemp)"
+            chmod 0600 "$TMPK"
+            if [ -f "$key_in" ]; then
+                cp -f "$key_in" "$TMPK"
+            else
+                printf '%s\n' "$key_in" > "$TMPK"
+            fi
+            if /usr/local/sbin/naomi-enroll-key "$TARGET_USER" "$TMPK"; then
+                log "Enrolled SSH public key for '${TARGET_USER}'"
+            else
+                warn "SSH public key validation failed; you can enroll later with: sudo naomi-enroll-key ${TARGET_USER} <file.pub>"
+            fi
+            rm -f "$TMPK"
+        fi
+        ;;
+esac
+
+# 4. Hostname configuration
+CUR_HOST="$(cat /etc/hostname 2>/dev/null || echo naomi)"
+printf '\nDevice hostname [%s]: ' "$CUR_HOST"
+IFS= read -r new_host || new_host=""
+new_host="${new_host:-$CUR_HOST}"
+if valid_hostname "$new_host"; then
+    printf '%s\n' "$new_host" > /etc/hostname
+    chmod 0644 /etc/hostname
+    if grep -q '^127\.0\.1\.1' /etc/hosts 2>/dev/null; then
+        sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t${new_host}/" /etc/hosts
+    else
+        printf '127.0.1.1\t%s\n' "$new_host" >> /etc/hosts
+    fi
+    hostname "$new_host" 2>/dev/null || true
+    log "Hostname set to '${new_host}'"
+else
+    warn "Invalid hostname '${new_host}'; keeping '${CUR_HOST}'"
+fi
+
+# 5. Console display font size
+if [ -x /usr/local/sbin/naomi-display-ctl ]; then
+    printf '\nConsole font size (small / medium / large / xlarge) [large]: '
+    IFS= read -r font_choice || font_choice=""
+    font_choice="${font_choice:-large}"
+    /usr/local/sbin/naomi-display-ctl --set-font "$font_choice" 2>/dev/null || warn "Kept default display font"
+fi
+
+# 6. Networking & Wi-Fi firmware status
+printf '\n=== Networking & Firmware Status ===\n'
+printf '  USB Ethernet recovery: usb0 -> 172.16.42.1/24 (connect via USB-C)\n'
+if [ -f /lib/firmware/brcm/brcmfmac4375-pcie.bin ] && [ -f /lib/firmware/brcm/brcmfmac4375-pcie.txt ]; then
+    printf '  BCM4375 Wi-Fi firmware: FOUND in /lib/firmware/brcm/\n'
+    printf '  Configure Wi-Fi now (wpa_supplicant on wlp1s0)? [y/N]: '
+    IFS= read -r ans_wifi || ans_wifi=""
+    case "$ans_wifi" in
+        y|Y|yes|YES)
+            printf '  Wi-Fi SSID: '
+            IFS= read -r ssid || ssid=""
+            printf '  Wi-Fi Passphrase (hidden): '
+            stty -echo 2>/dev/null || true
+            IFS= read -r psk || psk=""
+            stty echo 2>/dev/null || true
+            printf '\n'
+            if [ -n "$ssid" ] && [ -n "$psk" ] && command -v wpa_passphrase >/dev/null 2>&1; then
+                mkdir -p /etc/wpa_supplicant
+                umask 077
+                {
+                    echo "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
+                    echo "update_config=1"
+                    wpa_passphrase "$ssid" "$psk" | grep -v '#psk='
+                } > /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
+                chmod 0600 /etc/wpa_supplicant/wpa_supplicant-wlp1s0.conf
+                systemctl enable --now wpa_supplicant@wlp1s0.service 2>/dev/null || true
+                log "Saved Wi-Fi credentials for SSID '${ssid}'"
+            fi
+            ;;
+    esac
+else
+    printf '  BCM4375 Wi-Fi firmware: NOT INSTALLED (proprietary blobs are not distributed).\n'
+    printf '  To enable Wi-Fi later, extract brcmfmac4375-pcie.{bin,txt} from your own\n'
+    printf '  SM-G985F stock vendor partition into /lib/firmware/brcm/ (0644 root:root).\n'
+fi
+
+date -u +"%Y-%m-%dT%H:%M:%SZ" > "$DONE_MARKER"
+chmod 0644 "$DONE_MARKER"
+printf '\nFirst-boot setup complete! Switching to local login prompt.\n'

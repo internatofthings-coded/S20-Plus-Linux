@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Naomi Linux Framebuffer Console Font, Orientation & OSK Viewport Manager.
+
+Accounts for actual framebuffer dimensions (/sys/class/graphics/fb0/virtual_size),
+configures readable Terminus console fonts for the 1440x3200 S20+ OLED display,
+applies fbcon orientation safely, and reserves tty1 bottom rows so the on-screen
+keyboard (Buffyboard) does not obscure active terminal output.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_CONFIG = Path("/etc/naomi/display.conf")
+DEFAULT_RUNTIME_GEOM = Path("/run/naomi/tty1-geometry")
+FONT_DIR = Path("/usr/share/consolefonts")
+
+FONT_PRESETS = {
+    "small": {"file": "Uni2-Terminus16.psf.gz", "cell_w": 8, "cell_h": 16},
+    "medium": {"file": "Uni2-Terminus24x12.psf.gz", "cell_w": 12, "cell_h": 24},
+    "large": {"file": "Uni2-Terminus32x16.psf.gz", "cell_w": 16, "cell_h": 32},
+    "xlarge": {"file": "Uni2-TerminusBold32x16.psf.gz", "cell_w": 16, "cell_h": 32},
+}
+
+ORIENTATIONS = {
+    "portrait": 0,
+    "landscape-cw": 1,
+    "inverted": 2,
+    "landscape-ccw": 3,
+}
+
+
+def load_config(path: Path) -> dict[str, str]:
+    cfg = {
+        "FONT_SIZE": "large",
+        "ORIENTATION": "portrait",
+        "OSK_RESERVE_ENABLED": "auto",
+        "OSK_RESERVE_PERCENT": "35",
+    }
+    if not path.is_file():
+        return cfg
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+
+def save_config(path: Path, cfg: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = (
+        "# Naomi Linux Display, Console Font, Orientation & OSK Layout\n"
+        f'FONT_SIZE="{cfg["FONT_SIZE"]}"\n'
+        f'ORIENTATION="{cfg["ORIENTATION"]}"\n'
+        f'OSK_RESERVE_ENABLED="{cfg["OSK_RESERVE_ENABLED"]}"\n'
+        f'OSK_RESERVE_PERCENT="{cfg["OSK_RESERVE_PERCENT"]}"\n'
+    )
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o644)
+
+
+def read_fb_dimensions(sysfs_root: Path) -> tuple[int, int] | None:
+    vsize = sysfs_root / "class" / "graphics" / "fb0" / "virtual_size"
+    if vsize.is_file():
+        try:
+            parts = vsize.read_text(encoding="utf-8").strip().split(",")
+            if len(parts) == 2:
+                w, h = int(parts[0]), int(parts[1])
+                if w > 0 and h > 0:
+                    return w, h
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def compute_layout(
+    fb_w: int,
+    fb_h: int,
+    font_size: str,
+    orientation: str,
+    osk_enabled: str,
+    osk_pct: int,
+    buffyboard_present: bool,
+) -> dict:
+    preset = FONT_PRESETS.get(font_size, FONT_PRESETS["large"])
+    rot = ORIENTATIONS.get(orientation, 0)
+    eff_w, eff_h = (fb_h, fb_w) if rot in (1, 3) else (fb_w, fb_h)
+
+    full_cols = max(20, eff_w // preset["cell_w"])
+    full_rows = max(10, eff_h // preset["cell_h"])
+
+    pct = max(0, min(55, osk_pct))
+    if osk_enabled == "yes":
+        reserve_active = True
+    elif osk_enabled == "no":
+        reserve_active = False
+    else:
+        # auto: reserve space if buffyboard is installed OR on tall portrait phone screens
+        reserve_active = buffyboard_present or (eff_h > eff_w and eff_h >= 1600)
+
+    usable_h = (eff_h * (100 - pct)) // 100 if reserve_active else eff_h
+    usable_rows = max(12, usable_h // preset["cell_h"])
+    if usable_rows > full_rows:
+        usable_rows = full_rows
+
+    return {
+        "fb_width": fb_w,
+        "fb_height": fb_h,
+        "effective_width": eff_w,
+        "effective_height": eff_h,
+        "orientation": orientation,
+        "fbcon_rotate": rot,
+        "font_size": font_size,
+        "font_file": preset["file"],
+        "cell_width": preset["cell_w"],
+        "cell_height": preset["cell_h"],
+        "full_cols": full_cols,
+        "full_rows": full_rows,
+        "osk_reserve_active": reserve_active,
+        "osk_reserve_percent": pct if reserve_active else 0,
+        "tty1_cols": full_cols,
+        "tty1_rows": usable_rows,
+    }
+
+
+def apply_layout(layout: dict, sysfs_root: Path, runtime_geom: Path, tty_dev: str = "/dev/tty1") -> None:
+    rot_path = sysfs_root / "class" / "graphics" / "fbcon" / "rotate"
+    if rot_path.is_file() and os.access(rot_path, os.W_OK):
+        try:
+            rot_path.write_text(f"{layout['fbcon_rotate']}\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    font_path = FONT_DIR / layout["font_file"]
+    if font_path.is_file() and os.path.exists(tty_dev):
+        subprocess.run(["setfont", "-C", tty_dev, str(font_path)], check=False)
+
+    runtime_geom.parent.mkdir(parents=True, exist_ok=True)
+    runtime_geom.write_text(
+        f"NAOMI_TTY_COLS={layout['tty1_cols']}\n"
+        f"NAOMI_TTY_ROWS={layout['tty1_rows']}\n"
+        f"NAOMI_FONT_SIZE={layout['font_size']}\n"
+        f"NAOMI_ORIENTATION={layout['orientation']}\n",
+        encoding="utf-8",
+    )
+    os.chmod(runtime_geom, 0o644)
+
+    if os.path.exists(tty_dev) and os.access(tty_dev, os.W_OK):
+        subprocess.run(
+            ["stty", "-F", tty_dev, "rows", str(layout["tty1_rows"]), "cols", str(layout["tty1_cols"])],
+            check=False,
+        )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Naomi Linux display, font, orientation & OSK layout manager")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    ap.add_argument("--sysfs", type=Path, default=Path("/sys"))
+    ap.add_argument("--runtime-geom", type=Path, default=DEFAULT_RUNTIME_GEOM)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--set-font", choices=sorted(FONT_PRESETS.keys()))
+    ap.add_argument("--set-orientation", choices=sorted(ORIENTATIONS.keys()))
+    ap.add_argument("--set-osk-reserve", type=int, help="OSK bottom reserve percentage (0..55)")
+    ap.add_argument("--set-osk-mode", choices=("auto", "yes", "no"))
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    changed = False
+    if args.set_font:
+        cfg["FONT_SIZE"] = args.set_font
+        changed = True
+    if args.set_orientation:
+        cfg["ORIENTATION"] = args.set_orientation
+        changed = True
+    if args.set_osk_reserve is not None:
+        if not (0 <= args.set_osk_reserve <= 55):
+            sys.exit("OSK reserve percentage must be between 0 and 55")
+        cfg["OSK_RESERVE_PERCENT"] = str(args.set_osk_reserve)
+        changed = True
+    if args.set_osk_mode:
+        cfg["OSK_RESERVE_ENABLED"] = args.set_osk_mode
+        changed = True
+
+    if changed:
+        save_config(args.config, cfg)
+
+    dims = read_fb_dimensions(args.sysfs)
+    fb_w, fb_h = dims if dims else (1440, 3200)
+    try:
+        osk_pct = int(cfg.get("OSK_RESERVE_PERCENT", "35"))
+    except ValueError:
+        osk_pct = 35
+
+    layout = compute_layout(
+        fb_w=fb_w,
+        fb_h=fb_h,
+        font_size=cfg.get("FONT_SIZE", "large"),
+        orientation=cfg.get("ORIENTATION", "portrait"),
+        osk_enabled=cfg.get("OSK_RESERVE_ENABLED", "auto"),
+        osk_pct=osk_pct,
+        buffyboard_present=Path("/usr/bin/buffyboard").is_file(),
+    )
+    layout["fb_detected"] = dims is not None
+
+    if args.apply or changed:
+        apply_layout(layout, args.sysfs, args.runtime_geom)
+
+    if args.json:
+        print(json.dumps(layout, indent=2))
+    elif args.status or not (args.apply or changed):
+        print(f"Framebuffer:   {layout['fb_width']}x{layout['fb_height']} ({'detected' if layout['fb_detected'] else 'default-s20+'})")
+        print(f"Orientation:   {layout['orientation']} (fbcon rotate={layout['fbcon_rotate']}, effective {layout['effective_width']}x{layout['effective_height']})")
+        print(f"Console Font:  {layout['font_size']} ({layout['font_file']}, {layout['cell_width']}x{layout['cell_height']})")
+        print(f"Full Grid:     {layout['full_cols']} cols x {layout['full_rows']} rows")
+        print(f"OSK Reserve:   {'active' if layout['osk_reserve_active'] else 'inactive'} ({layout['osk_reserve_percent']}%) -> tty1 {layout['tty1_cols']}x{layout['tty1_rows']}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,20 @@
+[Unit]
+Description=Naomi Linux Interactive First-Boot Onboarding (tty1)
+ConditionPathExists=!/var/lib/naomi/onboarding-done
+ConditionPathExists=/dev/fb0
+After=naomi-firstboot.service naomi-display.service nftables.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/naomi-setup
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

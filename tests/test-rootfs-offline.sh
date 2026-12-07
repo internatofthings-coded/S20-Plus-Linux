@@ -16,23 +16,41 @@ TMP_LIST="$(mktemp)"
 trap 'rm -f "$TMP_LIST"' EXIT
 zstd -dc "$TAR_ZST" | tar -tf - > "$TMP_LIST"
 
-echo "[rootfs-audit] 2. Verifying required files exist..."
+echo "[rootfs-audit] 2. Verifying required security, usability & system files exist..."
 for req in \
     "./etc/naomi-rootfs-ready" \
     "./etc/sysctl.d/90-naomi-security.conf" \
     "./etc/ssh/sshd_config.d/90-naomi-hardening.conf" \
     "./etc/nftables.conf" \
+    "./etc/systemd/system/nftables.service.d/10-before-network.conf" \
     "./etc/systemd/system/naomi-firstboot.service" \
+    "./etc/systemd/system/naomi-usb-gadget.service" \
+    "./etc/systemd/system/naomi-ttygs0.service" \
+    "./etc/systemd/system/naomi-display.service" \
+    "./etc/systemd/system/naomi-onboarding.service" \
+    "./etc/systemd/system/naomi-buffyboard.service" \
+    "./etc/naomi/display.conf" \
+    "./etc/profile.d/20-naomi-tty-layout.sh" \
+    "./etc/profile.d/99-naomi-motd.sh" \
+    "./usr/sbin/nft" \
+    "./usr/bin/setfont" \
+    "./usr/share/consolefonts/Uni2-Terminus32x16.psf.gz" \
+    "./usr/local/bin/naomi-motd" \
     "./usr/local/sbin/naomi-firstboot.sh" \
+    "./usr/local/sbin/naomi-setup" \
     "./usr/local/sbin/naomi-enroll-key" \
+    "./usr/local/sbin/naomi-usb-gadget.sh" \
+    "./usr/local/sbin/naomi-ttygs0-getty.py" \
+    "./usr/local/sbin/naomi-display-ctl" \
+    "./usr/local/lib/naomi/libnaomi_uinput_filter.so" \
     "./etc/machine-id"; do
     grep -Fxq "$req" "$TMP_LIST" || { echo "ERROR: Missing required file in rootfs: $req" >&2; exit 1; }
 done
 
 echo "[rootfs-audit] 3. Verifying forbidden files/secrets are ABSENT..."
-if grep -Eq '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history)' "$TMP_LIST"; then
+if grep -Eq '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST"; then
     echo "ERROR: Forbidden file found in rootfs!" >&2
-    grep -E '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history)' "$TMP_LIST" >&2
+    grep -E '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST" >&2
     exit 1
 fi
 

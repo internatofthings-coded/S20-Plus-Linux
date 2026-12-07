@@ -5,22 +5,26 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "[static] Checking bash syntax on all .sh scripts..."
-for f in $(find "$REPO_ROOT" -name '*.sh' ! -path '*/.git/*' ! -path '*/release-out/*' | sort); do
+for f in $(find "$REPO_ROOT" -name '*.sh' ! -path '*/.git/*' ! -path '*/build/*' ! -path '*/release-out/*' | sort); do
     bash -n "$f"
 done
 
-echo "[static] Checking POSIX sh syntax on initramfs/firstboot scripts..."
+echo "[static] Checking POSIX sh syntax on initramfs/firstboot/gadget scripts..."
 sh -n "$REPO_ROOT/device/sm-g985f/initramfs/init"
 sh -n "$REPO_ROOT/rootfs/overlay/usr/local/sbin/naomi-firstboot.sh"
 sh -n "$REPO_ROOT/rootfs/overlay/usr/local/sbin/naomi-enroll-key"
+sh -n "$REPO_ROOT/rootfs/overlay/usr/local/sbin/naomi-usb-gadget.sh"
+bash -n "$REPO_ROOT/rootfs/overlay/usr/local/sbin/naomi-setup"
+bash -n "$REPO_ROOT/rootfs/overlay/etc/profile.d/20-naomi-tty-layout.sh"
+bash -n "$REPO_ROOT/rootfs/overlay/etc/profile.d/99-naomi-motd.sh"
 
 echo "[static] Checking Python syntax..."
-for f in $(find "$REPO_ROOT" -name '*.py' ! -path '*/.git/*' ! -path '*/release-out/*' | sort); do
+for f in $(find "$REPO_ROOT" -name '*.py' ! -path '*/.git/*' ! -path '*/build/*' ! -path '*/release-out/*' | sort); do
     python3 -m py_compile "$f"
 done
 
 echo "[static] Checking JSON files..."
-for f in $(find "$REPO_ROOT" -name '*.json' ! -path '*/.git/*' | sort); do
+for f in $(find "$REPO_ROOT" -name '*.json' ! -path '*/.git/*' ! -path '*/build/*' ! -path '*/release-out/*' | sort); do
     python3 -m json.tool "$f" >/dev/null
 done
 
