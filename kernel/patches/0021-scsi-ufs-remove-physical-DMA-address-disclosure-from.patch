@@ -1,0 +1,87 @@
+From a5d3c091a8cd0fa0af0294319fb9dedccdd8937f Mon Sep 17 00:00:00 2001
+From: Boros Maintainer <boros@local>
+Date: Mon, 7 Dec 2026 06:47:30 +0800
+Subject: [PATCH] scsi: ufs: remove physical/DMA address disclosure from
+ production diagnostics and rate-limit OCS logs (N-006)
+
+---
+ drivers/ufs/core/ufshcd.c     |  6 ++----
+ drivers/ufs/host/ufs-exynos.c | 40 +++++++++++++++++------------------
+ 2 files changed, 21 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 8e85ff087..369c843aa 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -5508,18 +5508,16 @@ ufshcd_transfer_rsp_status(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
+ 			const struct ufshcd_sg_entry *prdt0 = lrbp->ucd_prdt_ptr;
+ 			u16 prdt_len = le16_to_cpu(utrd->prd_table_length);
+ 
+-			dev_err(hba->dev,
+-				"B050 OCS diag: tag=%d ocs=0x%x ct=%u dd=%u crypto=%u ucd=0x%llx rsp_off=%u rsp_len=%u prdt_off=%u prdt_len=%u sg_sz=%zu prdt0_addr=0x%llx prdt0_sz=0x%08x\n",
++			dev_err_ratelimited(hba->dev,
++				"UFS OCS diag: tag=%d ocs=0x%x ct=%u dd=%u crypto=%u rsp_off=%u rsp_len=%u prdt_off=%u prdt_len=%u sg_sz=%zu prdt0_sz=0x%08x\n",
+ 				lrbp->task_tag, ocs,
+ 				utrd->header.command_type,
+ 				utrd->header.data_direction,
+ 				utrd->header.enable_crypto,
+-				(unsigned long long)le64_to_cpu(utrd->command_desc_base_addr),
+ 				le16_to_cpu(utrd->response_upiu_offset),
+ 				le16_to_cpu(utrd->response_upiu_length),
+ 				le16_to_cpu(utrd->prd_table_offset),
+ 				prdt_len, ufshcd_sg_entry_size(hba),
+-				(unsigned long long)((prdt_len && prdt0) ? le64_to_cpu(prdt0->addr) : 0),
+ 				(prdt_len && prdt0) ? le32_to_cpu(prdt0->size) : 0);
+ 		}
+ 		ufshcd_print_evt_hist(hba);
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 068129d29..600a720a8 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -1076,27 +1076,25 @@ static void exynos_ufs_diag_dump(struct ufs_hba *hba, struct exynos_ufs *ufs,
+ 	if (ufs->sysreg)
+ 		ret = regmap_read(ufs->sysreg, ufs->iocc_offset, &iocc);
+ 
+-	dev_info(hba->dev,
+-		 "B050 diag(%s): of_dma_coherent=%d dev_coherent=%d dma_mask=%llx iocc_off=0x%x iocc_mask=0x%x iocc_val=0x%x sysreg_read=%d sysreg=0x%08x\n",
+-		 when, of_dma_is_coherent(hba->dev->of_node),
+-		 dev_is_dma_coherent(hba->dev),
+-		 (unsigned long long)(hba->dev->dma_mask ? *hba->dev->dma_mask : 0),
+-		 ufs->iocc_offset, ufs->iocc_mask, ufs->iocc_val, ret, iocc);
+-	dev_info(hba->dev,
+-		 "B050 diag(%s): caps=0x%08x crypto_cap=%d hba_caps=0x%x fmp_crypto=%d opts=0x%x ufspr_secure=%d sg_entry_size=%zu ucdl_dma=%pad utrdl_dma=%pad nutrs=%d quirks=0x%x\n",
+-		 when, hba->capabilities,
+-		 !!(hba->capabilities & MASK_CRYPTO_SUPPORT),
+-		 hba->caps, !!(hba->caps & UFSHCD_CAP_CRYPTO),
+-		 ufs->opts, !!(ufs->opts & EXYNOS_UFS_OPT_UFSPR_SECURE),
+-		 ufshcd_sg_entry_size(hba), &hba->ucdl_dma_addr,
+-		 &hba->utrdl_dma_addr, hba->nutrs, hba->quirks);
+-	dev_info(hba->dev,
+-		 "B050 diag(%s): HCI nexus_type=0x%08x txprdt=0x%08x rxprdt=0x%08x reorder=0x%08x axi_burst=0x%08x\n",
+-		 when, hci_readl(ufs, HCI_UTRL_NEXUS_TYPE),
+-		 hci_readl(ufs, HCI_TXPRDT_ENTRY_SIZE),
+-		 hci_readl(ufs, HCI_RXPRDT_ENTRY_SIZE),
+-		 hci_readl(ufs, HCI_DATA_REORDER),
+-		 hci_readl(ufs, HCI_AXIDMA_RWDATA_BURST_LEN));
++	dev_dbg(hba->dev,
++		"B050 diag(%s): of_dma_coherent=%d dev_coherent=%d iocc_off=0x%x iocc_mask=0x%x iocc_val=0x%x sysreg_read=%d sysreg=0x%08x\n",
++		when, of_dma_is_coherent(hba->dev->of_node),
++		dev_is_dma_coherent(hba->dev),
++		ufs->iocc_offset, ufs->iocc_mask, ufs->iocc_val, ret, iocc);
++	dev_dbg(hba->dev,
++		"B050 diag(%s): caps=0x%08x crypto_cap=%d hba_caps=0x%x fmp_crypto=%d opts=0x%x ufspr_secure=%d sg_entry_size=%zu nutrs=%d quirks=0x%x\n",
++		when, hba->capabilities,
++		!!(hba->capabilities & MASK_CRYPTO_SUPPORT),
++		hba->caps, !!(hba->caps & UFSHCD_CAP_CRYPTO),
++		ufs->opts, !!(ufs->opts & EXYNOS_UFS_OPT_UFSPR_SECURE),
++		ufshcd_sg_entry_size(hba), hba->nutrs, hba->quirks);
++	dev_dbg(hba->dev,
++		"B050 diag(%s): HCI nexus_type=0x%08x txprdt=0x%08x rxprdt=0x%08x reorder=0x%08x axi_burst=0x%08x\n",
++		when, hci_readl(ufs, HCI_UTRL_NEXUS_TYPE),
++		hci_readl(ufs, HCI_TXPRDT_ENTRY_SIZE),
++		hci_readl(ufs, HCI_RXPRDT_ENTRY_SIZE),
++		hci_readl(ufs, HCI_DATA_REORDER),
++		hci_readl(ufs, HCI_AXIDMA_RWDATA_BURST_LEN));
+ }
+ 
+ static int exynos_ufs_post_link(struct ufs_hba *hba)

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Validate and enroll an SSH public key for a non-root user on Naomi Linux.
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "Usage: $0 <username> <pubkey-file>" >&2
+    exit 2
+fi
+
+USER_NAME="$1"
+PUBKEY_FILE="$2"
+
+case "$USER_NAME" in
+    ''|root|*[!a-z0-9_-]*)
+        echo "ERROR: Invalid non-root username: $USER_NAME" >&2
+        exit 1
+        ;;
+esac
+
+[ -r "$PUBKEY_FILE" ] || { echo "ERROR: Public key file not readable: $PUBKEY_FILE" >&2; exit 1; }
+
+# Validate key syntax with ssh-keygen
+ssh-keygen -l -f "$PUBKEY_FILE" >/dev/null
+
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo,adm,systemd-journal "$USER_NAME"
+    passwd -l "$USER_NAME" >/dev/null
+fi
+
+HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+[ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ] || { echo "ERROR: Home directory missing for $USER_NAME" >&2; exit 1; }
+
+mkdir -p "$HOME_DIR/.ssh"
+install -m 0600 /dev/null "$HOME_DIR/.ssh/authorized_keys"
+grep -v '^[[:space:]]*$' "$PUBKEY_FILE" | head -n 1 > "$HOME_DIR/.ssh/authorized_keys"
+chown -R "$USER_NAME:$USER_NAME" "$HOME_DIR/.ssh"
+chmod 0750 "$HOME_DIR"
+chmod 0700 "$HOME_DIR/.ssh"
+chmod 0600 "$HOME_DIR/.ssh/authorized_keys"

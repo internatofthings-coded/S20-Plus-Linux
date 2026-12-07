@@ -1,0 +1,405 @@
+From 97c95ca2c054b7eb2f09bfeb4e532904b53c1ee7 Mon Sep 17 00:00:00 2001
+From: Boros Maintainer <boros@local>
+Date: Mon, 7 Dec 2026 06:46:41 +0800
+Subject: [PATCH] firmware: exynos-acpm: validate SRAM bounds, channel
+ metadata, mailbox IDs, and mutable queue indices (N-003)
+
+---
+ drivers/firmware/samsung/exynos-acpm.c | 209 +++++++++++++++++++++----
+ 1 file changed, 180 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 4639a80bd..7c8c127d1 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -33,6 +33,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
++#include <linux/overflow.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/slab.h>
+@@ -57,6 +58,12 @@
+ #define ACPM_GS101_INITDATA_BASE	0xa000
+ #define ACPM_EXYNOS990_INITDATA_BASE	0x7000
+ 
++/* Strict firmware metadata bounds (N-003) */
++#define ACPM_MAX_CHANS			32U
++#define ACPM_MAX_CHAN_ID		31U	/* 32-bit INTSR1/INTCR1 bitmask */
++#define ACPM_MAX_QLEN			1024U
++#define ACPM_MAX_MLEN			1024U
++
+ struct acpm_shmem {
+ 	u32 reserved[2];
+ 	u32 chans;
+@@ -110,6 +117,7 @@ struct acpm_chan {
+ 	u8 seqnum;
+ 	u8 id;
+ 	bool poll_completion;
++	bool valid;
+ 
+ 	DECLARE_BITMAP(bitmap_seqnum, ACPM_SEQNUM_MAX - 1);
+ 	struct acpm_rx_data rx_data[ACPM_SEQNUM_MAX];
+@@ -118,6 +126,7 @@ struct acpm_chan {
+ struct acpm_info {
+ 	struct acpm_shmem __iomem *shmem;
+ 	void __iomem *sram_base;
++	resource_size_t sram_size;
+ 	void __iomem *mbox_intr;
+ 	struct acpm_chan *chans;
+ 	struct device *dev;
+@@ -135,6 +144,45 @@ struct acpm_match_data {
+ #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
+ #define handle_to_acpm_info(h) container_of(h, struct acpm_info, handle)
+ 
++static bool acpm_sram_range_valid(resource_size_t sram_size, u64 offset, u64 len)
++{
++	u64 end;
++
++	if (!len || !IS_ALIGNED(offset, sizeof(u32)))
++		return false;
++	if (check_add_overflow(offset, len, &end))
++		return false;
++	return end <= (u64)sram_size;
++}
++
++static int acpm_validate_chan_meta(resource_size_t sram_size,
++				   const struct acpm_chan_shmem *meta)
++{
++	u64 qbytes;
++
++	if (meta->id > ACPM_MAX_CHAN_ID)
++		return -EINVAL;
++	if (!meta->qlen || meta->qlen > ACPM_MAX_QLEN)
++		return -EINVAL;
++	if (meta->mlen < sizeof(u32) || meta->mlen > ACPM_MAX_MLEN ||
++	    !IS_ALIGNED(meta->mlen, sizeof(u32)))
++		return -EINVAL;
++	if (check_mul_overflow((u64)meta->qlen, (u64)meta->mlen, &qbytes))
++		return -EOVERFLOW;
++
++	if (!acpm_sram_range_valid(sram_size, meta->rx_base, qbytes) ||
++	    !acpm_sram_range_valid(sram_size, meta->rx_rear, sizeof(u32)) ||
++	    !acpm_sram_range_valid(sram_size, meta->rx_front, sizeof(u32)))
++		return -ERANGE;
++
++	if (!acpm_sram_range_valid(sram_size, meta->tx_base, qbytes) ||
++	    !acpm_sram_range_valid(sram_size, meta->tx_rear, sizeof(u32)) ||
++	    !acpm_sram_range_valid(sram_size, meta->tx_front, sizeof(u32)))
++		return -ERANGE;
++
++	return 0;
++}
++
+ static bool acpm_spin_lock_acquire(spinlock_t *lock, unsigned long *flags,
+ 				   bool shutdown_path)
+ {
+@@ -184,17 +232,28 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 	const void __iomem *base, *addr;
+ 	struct acpm_rx_data *rx_data;
+ 	unsigned long flags;
+-	u32 i, val, mlen;
++	u32 i, val, mlen, steps = 0;
+ 	int ret = 0;
+ 
+ 	*native_match = false;
+ 
++	if (!achan->valid || !achan->qlen)
++		return -EINVAL;
++
+ 	if (!acpm_spin_lock_acquire(&achan->rx_lock, &flags, shutdown_path))
+ 		return -EBUSY;
+ 
+ 	rx_front = readl(achan->rx.front);
+ 	i = readl(achan->rx.rear);
+ 
++	if (rx_front >= achan->qlen || i >= achan->qlen) {
++		dev_err_ratelimited(achan->acpm->dev,
++				    "ACPM: invalid RX queue indices ch:%u front:%u rear:%u qlen:%u\n",
++				    achan->id, rx_front, i, achan->qlen);
++		ret = -EIO;
++		goto out_unlock;
++	}
++
+ 	tx_seqnum = FIELD_GET(ACPM_PROTOCOL_SEQNUM, xfer->txd[0]);
+ 
+ 	if (i == rx_front)
+@@ -203,9 +262,13 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 	base = achan->rx.base;
+ 	mlen = achan->mlen;
+ 
+-	/* Drain RX queue. */
++	/* Drain RX queue with bounded iteration count. */
+ 	do {
+-		addr = base + mlen * i;
++		if (++steps > achan->qlen) {
++			ret = -EIO;
++			goto out_unlock;
++		}
++		addr = base + (size_t)mlen * i;
+ 		val = readl(addr);
+ 
+ 		rx_seqnum = FIELD_GET(ACPM_PROTOCOL_SEQNUM, val);
+@@ -263,7 +326,7 @@ static void acpm_drain_stale_rx(struct acpm_chan *achan, bool shutdown_path)
+ 	unsigned long flags;
+ 	u32 rx_front, i;
+ 
+-	if (achan->qlen <= 1)
++	if (!achan->valid || achan->qlen <= 1)
+ 		return;
+ 
+ 	if (!acpm_spin_lock_acquire(&achan->rx_lock, &flags, shutdown_path))
+@@ -271,6 +334,13 @@ static void acpm_drain_stale_rx(struct acpm_chan *achan, bool shutdown_path)
+ 
+ 	rx_front = readl(achan->rx.front);
+ 	i = readl(achan->rx.rear);
++	if (rx_front >= achan->qlen || i >= achan->qlen) {
++		dev_warn_ratelimited(achan->acpm->dev,
++				     "ACPM: refusing stale RX flush with invalid indices ch:%u (%u -> %u, qlen:%u)\n",
++				     achan->id, i, rx_front, achan->qlen);
++		spin_unlock_irqrestore(&achan->rx_lock, flags);
++		return;
++	}
+ 	if (i != rx_front &&
+ 	    bitmap_empty(achan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1)) {
+ 		dev_warn_ratelimited(achan->acpm->dev,
+@@ -459,9 +529,13 @@ static int __acpm_do_xfer(struct acpm_handle *handle,
+ 
+ 	achan = &acpm->chans[xfer->acpm_chan_id];
+ 
+-	if (!xfer->txd ||
+-	    (xfer->txcnt * sizeof(*xfer->txd) > achan->mlen) ||
+-	    (xfer->rxcnt * sizeof(*xfer->rxd) > achan->mlen))
++	if (!achan->valid || !achan->chan || !achan->qlen ||
++	    achan->id > ACPM_MAX_CHAN_ID)
++		return -EINVAL;
++
++	if (!xfer->txd || (xfer->rxcnt && !xfer->rxd) ||
++	    (xfer->txcnt > achan->mlen / sizeof(*xfer->txd)) ||
++	    (xfer->rxcnt > achan->mlen / sizeof(*xfer->rxd)))
+ 		return -EINVAL;
+ 
+ 	if (!achan->poll_completion)
+@@ -500,6 +574,14 @@ static int __acpm_do_xfer(struct acpm_handle *handle,
+ 	}
+ 
+ 	tx_front = readl(achan->tx.front);
++	if (tx_front >= achan->qlen) {
++		dev_err_ratelimited(acpm->dev,
++				    "ACPM: invalid TX front index ch:%u front:%u qlen:%u\n",
++				    achan->id, tx_front, achan->qlen);
++		spin_unlock_irqrestore(&achan->tx_lock, flags);
++		ret = -EIO;
++		goto out_xfer_unlock;
++	}
+ 	idx = (tx_front + 1) % achan->qlen;
+ 
+ 	if (achan->qlen > 1) {
+@@ -525,7 +607,7 @@ static int __acpm_do_xfer(struct acpm_handle *handle,
+ 			writel(0, achan->rx.base);
+ 	}
+ 
+-	__iowrite32_copy(achan->tx.base + achan->mlen * tx_front,
++	__iowrite32_copy(achan->tx.base + (size_t)achan->mlen * tx_front,
+ 			 xfer->txd, xfer->txcnt);
+ 	writel(idx, achan->tx.front);
+ 
+@@ -579,30 +661,53 @@ void acpm_set_xfer(struct acpm_xfer *xfer, u32 *cmd, size_t cmdcnt,
+ 	}
+ }
+ 
+-static void acpm_chan_shmem_get_params(struct acpm_chan *achan,
+-				struct acpm_chan_shmem __iomem *chan_shmem)
++static int acpm_chan_shmem_get_params(struct acpm_chan *achan,
++				      struct acpm_chan_shmem __iomem *chan_shmem)
+ {
+ 	void __iomem *base = achan->acpm->sram_base;
+ 	struct acpm_queue *rx = &achan->rx;
+ 	struct acpm_queue *tx = &achan->tx;
++	struct acpm_chan_shmem meta;
++	int ret;
++
++	meta.id = readl(&chan_shmem->id);
++	meta.rx_rear = readl(&chan_shmem->rx_rear);
++	meta.rx_front = readl(&chan_shmem->rx_front);
++	meta.rx_base = readl(&chan_shmem->rx_base);
++	meta.tx_rear = readl(&chan_shmem->tx_rear);
++	meta.tx_front = readl(&chan_shmem->tx_front);
++	meta.tx_base = readl(&chan_shmem->tx_base);
++	meta.qlen = readl(&chan_shmem->qlen);
++	meta.mlen = readl(&chan_shmem->mlen);
++	meta.poll_completion = readl(&chan_shmem->poll_completion);
++
++	ret = acpm_validate_chan_meta(achan->acpm->sram_size, &meta);
++	if (ret) {
++		dev_warn_ratelimited(achan->acpm->dev,
++				     "ACPM: rejecting invalid channel idx=%d id=%u qlen=%u mlen=%u (%d)\n",
++				     (int)(achan - achan->acpm->chans),
++				     meta.id, meta.qlen, meta.mlen, ret);
++		return ret;
++	}
+ 
+-	achan->mlen = readl(&chan_shmem->mlen);
+-	achan->poll_completion = readl(&chan_shmem->poll_completion);
+-	achan->id = readl(&chan_shmem->id);
+-	achan->qlen = readl(&chan_shmem->qlen);
++	achan->mlen = meta.mlen;
++	achan->poll_completion = !!meta.poll_completion;
++	achan->id = meta.id;
++	achan->qlen = meta.qlen;
+ 
+-	tx->base = base + readl(&chan_shmem->rx_base);
+-	tx->rear = base + readl(&chan_shmem->rx_rear);
+-	tx->front = base + readl(&chan_shmem->rx_front);
++	tx->base = base + meta.rx_base;
++	tx->rear = base + meta.rx_rear;
++	tx->front = base + meta.rx_front;
+ 
+-	rx->base = base + readl(&chan_shmem->tx_base);
+-	rx->rear = base + readl(&chan_shmem->tx_rear);
+-	rx->front = base + readl(&chan_shmem->tx_front);
++	rx->base = base + meta.tx_base;
++	rx->rear = base + meta.tx_rear;
++	rx->front = base + meta.tx_front;
+ 
+ 	dev_info(achan->acpm->dev,
+ 		 "acpm chan idx=%d id=%d poll=%d mlen=%d qlen=%d\n",
+ 		 (int)(achan - achan->acpm->chans), achan->id,
+ 		 achan->poll_completion, achan->mlen, achan->qlen);
++	return 0;
+ }
+ 
+ static int acpm_achan_alloc_cmds(struct acpm_chan *achan)
+@@ -644,9 +749,28 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 	struct acpm_shmem __iomem *shmem = acpm->shmem;
+ 	struct acpm_chan_shmem __iomem *chans_shmem;
+ 	struct device *dev = acpm->dev;
++	u32 num_chans, chans_off, valid_chans = 0;
++	u64 table_bytes;
+ 	int i, ret;
+ 
+-	acpm->num_chans = readl(&shmem->num_chans);
++	num_chans = readl(&shmem->num_chans);
++	if (!num_chans || num_chans > ACPM_MAX_CHANS) {
++		dev_err(dev, "ACPM: invalid num_chans=%u (max %u)\n",
++			num_chans, ACPM_MAX_CHANS);
++		return -EINVAL;
++	}
++
++	chans_off = readl(&shmem->chans);
++	if (check_mul_overflow((u64)num_chans,
++			       (u64)sizeof(struct acpm_chan_shmem),
++			       &table_bytes) ||
++	    !acpm_sram_range_valid(acpm->sram_size, chans_off, table_bytes)) {
++		dev_err(dev, "ACPM: channel table out of SRAM bounds (num=%u)\n",
++			num_chans);
++		return -ERANGE;
++	}
++
++	acpm->num_chans = num_chans;
+ 	acpm->chans = devm_kcalloc(dev, acpm->num_chans, sizeof(*acpm->chans),
+ 				   GFP_KERNEL);
+ 	if (!acpm->chans)
+@@ -656,7 +780,7 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to add mbox free action.\n");
+ 
+-	chans_shmem = acpm->sram_base + readl(&shmem->chans);
++	chans_shmem = acpm->sram_base + chans_off;
+ 
+ 	for (i = 0; i < acpm->num_chans; i++) {
+ 		struct acpm_chan_shmem __iomem *chan_shmem = &chans_shmem[i];
+@@ -664,22 +788,31 @@ static int acpm_channels_init(struct acpm_info *acpm)
+ 		struct mbox_client *cl = &achan->cl;
+ 
+ 		achan->acpm = acpm;
++		spin_lock_init(&achan->rx_lock);
++		spin_lock_init(&achan->tx_lock);
++		mutex_init(&achan->xfer_lock);
+ 
+-		acpm_chan_shmem_get_params(achan, chan_shmem);
++		ret = acpm_chan_shmem_get_params(achan, chan_shmem);
++		if (ret)
++			continue;
+ 
+ 		ret = acpm_achan_alloc_cmds(achan);
+ 		if (ret)
+ 			return ret;
+ 
+-		spin_lock_init(&achan->rx_lock);
+-		spin_lock_init(&achan->tx_lock);
+-		mutex_init(&achan->xfer_lock);
+-
+ 		cl->dev = dev;
+ 
+ 		achan->chan = mbox_request_channel(cl, 0);
+ 		if (IS_ERR(achan->chan))
+ 			return PTR_ERR(achan->chan);
++
++		achan->valid = true;
++		valid_chans++;
++	}
++
++	if (!valid_chans) {
++		dev_err(dev, "ACPM: no valid channels in firmware SRAM metadata\n");
++		return -EINVAL;
+ 	}
+ 
+ 	return 0;
+@@ -831,7 +964,8 @@ static int acpm_enter_wfi(struct acpm_info *acpm)
+ 
+ 	/* Select the framework channel by firmware id, not array index. */
+ 	for (i = 0; i < acpm->num_chans; i++) {
+-		if (acpm->chans[i].id == ACPM_POWEROFF_CHAN_ID) {
++		if (acpm->chans[i].valid &&
++		    acpm->chans[i].id == ACPM_POWEROFF_CHAN_ID) {
+ 			idx = i;
+ 			break;
+ 		}
+@@ -868,6 +1002,8 @@ static int acpm_shutdown_prepare(struct acpm_info *acpm, const char *mode)
+ 	smp_mb();
+ 
+ 	for (i = 0; i < acpm->num_chans; i++) {
++		if (!acpm->chans[i].valid)
++			continue;
+ 		mutex_lock(&acpm->chans[i].xfer_lock);
+ 		mutex_unlock(&acpm->chans[i].xfer_lock);
+ 
+@@ -953,12 +1089,20 @@ static int acpm_probe(struct platform_device *pdev)
+ 	if (!acpm->sram_base)
+ 		return dev_err_probe(dev, -ENOMEM,
+ 				     "Failed to ioremap shared memory.\n");
++	acpm->sram_size = size;
+ 
+ 	match_data = of_device_get_match_data(dev);
+ 	if (!match_data)
+ 		return dev_err_probe(dev, -EINVAL,
+ 				     "Failed to get match data.\n");
+ 
++	if (match_data->initdata_base < 0 ||
++	    !acpm_sram_range_valid(acpm->sram_size,
++				   (u64)match_data->initdata_base,
++				   sizeof(struct acpm_shmem)))
++		return dev_err_probe(dev, -ERANGE,
++				     "ACPM initdata out of SRAM bounds.\n");
++
+ 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
+ 	acpm->dev = dev;
+ 
+@@ -967,7 +1111,14 @@ static int acpm_probe(struct platform_device *pdev)
+ 			of_parse_phandle(dev->of_node, "mboxes", 0);
+ 
+ 		if (mbox_np) {
+-			acpm->mbox_intr = of_iomap(mbox_np, 0);
++			struct resource mbox_res;
++
++			if (!of_address_to_resource(mbox_np, 0, &mbox_res) &&
++			    resource_size(&mbox_res) >=
++			    ACPM_MBOX_INTSR1 + sizeof(u32))
++				acpm->mbox_intr = devm_ioremap(dev,
++							       mbox_res.start,
++							       resource_size(&mbox_res));
+ 			of_node_put(mbox_np);
+ 		}
+ 	}

@@ -1,0 +1,804 @@
+From 6768f88195cd40db0fbfcb3ff6053282974645dd Mon Sep 17 00:00:00 2001
+From: Boros Maintainer <boros@local>
+Date: Mon, 7 Dec 2026 06:40:58 +0800
+Subject: [PATCH] wifi: brcmfmac: isolate Exynos990 S2MPU DMA into dedicated 64
+ KiB pool and bounce buffers (N-001)
+
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        |   1 +
+ .../broadcom/brcm80211/brcmfmac/s2mpu.c       | 640 +++++++++++++++---
+ .../broadcom/brcm80211/brcmfmac/s2mpu.h       |   6 +-
+ 3 files changed, 547 insertions(+), 100 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 831d2e4f6..f0aba9a73 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2588,6 +2588,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 
+ 	brcmf_detach(&pdev->dev);
+ 	brcmf_free(&pdev->dev);
++	brcmf_s2mpu_cleanup_dev(&pdev->dev);
+ 
+ 	kfree(bus->bus_priv.pcie);
+ 	kfree(bus->msgbuf->flowrings);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.c
+index b0f8f606a..69afe420d 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.c
+@@ -1,21 +1,28 @@
+ // SPDX-License-Identifier: ISC
+ /*
+  * Samsung Exynos990 protects PCIe DMA with an EL2-managed stage-2 memory
+- * protection unit (S2MPU).  The stock z3s kernel grants and revokes HSI1
+- * access in its DMA map operations.  Mainline DMA operations do not know
+- * about that vendor ABI, so BCM4375 firmware boots but traps on its first
+- * host-memory transfer.
++ * protection unit (S2MPU).  Hardware grant granularity is 64 KiB.
+  *
+- * Keep this compatibility layer local to Samsung's BCM4375 PCI ID.  It
+- * wraps every coherent and streaming DMA mapping used by brcmfmac and
+- * mirrors the stock 64 KiB reference-counted grant scheme.
++ * N-001 isolation design:
++ *  - Never round general-purpose kernel/SLUB allocations outward to 64 KiB.
++ *  - Coherent allocations are rounded up to exact 64 KiB multiples, verified
++ *    64 KiB-aligned, zeroed before exposure, and registered as Wi-Fi-exclusive.
++ *  - Streaming mappings (brcmf_dma_map_single) are bounced through dedicated
++ *    64 KiB-aligned, 64 KiB-exclusive coherent DMA slabs (8 KiB slots) or
++ *    standalone 64 KiB-multiple bounce buffers for >8 KiB transfers.
++ *  - Every slot is zeroed before device exposure and on unmap before reuse.
++ *  - Pool exhaustion fails closed (DMA_MAPPING_ERROR); never falls back to
++ *    general allocator addresses.
+  */
+ 
+ #include <linux/arm-smccc.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/kernel.h>
++#include <linux/list.h>
+ #include <linux/pci.h>
++#include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/string.h>
+ 
+ #define BRCMFMAC_S2MPU_IMPLEMENTATION
+ #include "s2mpu.h"
+@@ -38,14 +45,62 @@
+ 					  EXYNOS_S2MPU_LOW_RAM_BASE) / \
+ 					 EXYNOS_S2MPU_GRANULE)
+ 
++/* Dedicated Wi-Fi-exclusive bounce pool: up to 512 x 64 KiB = 32 MiB (4096 x 8 KiB slots) */
++#define BRCMF_S2MPU_SLOT_SIZE		SZ_8K
++#define BRCMF_S2MPU_SLOTS_PER_SLAB	(EXYNOS_S2MPU_GRANULE / BRCMF_S2MPU_SLOT_SIZE)
++#define BRCMF_S2MPU_MAX_BOUNCE_SLABS	512U
++#define BRCMF_S2MPU_MAX_LARGE_BOUNCE	SZ_1M
++
++enum brcmf_s2mpu_owner {
++	S2MPU_OWNER_NONE = 0,
++	S2MPU_OWNER_COHERENT,
++	S2MPU_OWNER_BOUNCE_SLAB,
++	S2MPU_OWNER_BOUNCE_LARGE,
++};
++
++struct brcmf_s2mpu_slot {
++	void *orig_cpu_addr;
++	size_t mapped_size;
++	enum dma_data_direction dir;
++	bool in_use;
++};
++
++struct brcmf_s2mpu_slab {
++	struct list_head node;
++	struct device *dev;
++	void *cpu_addr;
++	dma_addr_t dma_addr;
++	u32 granule_index;
++	u16 active_slots;
++	struct brcmf_s2mpu_slot slots[BRCMF_S2MPU_SLOTS_PER_SLAB];
++};
++
++struct brcmf_s2mpu_large_buf {
++	struct device *dev;
++	void *cpu_addr;
++	void *orig_cpu_addr;
++	dma_addr_t dma_addr;
++	size_t alloc_size;
++	size_t mapped_size;
++	enum dma_data_direction dir;
++};
++
++struct brcmf_s2mpu_granule {
++	u8 owner_type;
++	u32 refs;
++	void *owner_ptr; /* slab* for BOUNCE_SLAB, large_buf* for BOUNCE_LARGE */
++};
++
+ static DEFINE_SPINLOCK(brcmf_s2mpu_lock);
+-static u32 brcmf_s2mpu_refs[EXYNOS_S2MPU_LOW_RAM_PAGES];
++static struct brcmf_s2mpu_granule brcmf_s2mpu_granules[EXYNOS_S2MPU_LOW_RAM_PAGES];
++static LIST_HEAD(brcmf_s2mpu_slabs);
++static unsigned int brcmf_s2mpu_slab_count;
+ 
+ static bool brcmf_s2mpu_required(struct device *dev)
+ {
+ 	struct pci_dev *pdev;
+ 
+-	if (!dev_is_pci(dev))
++	if (!dev || !dev_is_pci(dev))
+ 		return false;
+ 
+ 	pdev = to_pci_dev(dev);
+@@ -68,139 +123,173 @@ static unsigned long brcmf_s2mpu_hvc(dma_addr_t base,
+ 	return res.a0;
+ }
+ 
+-static int brcmf_s2mpu_bounds(dma_addr_t dma_addr, size_t size,
+-			      dma_addr_t *first, dma_addr_t *last)
++/* Strict 64 KiB alignment and bounds validator; never rounds outward. */
++static int brcmf_s2mpu_bounds_exact(dma_addr_t dma_addr, size_t size,
++				    u32 *first_idx, u32 *nr_granules)
+ {
+ 	u64 end;
+ 
+ 	if (!size)
+ 		return -EINVAL;
++	if (!IS_ALIGNED((u64)dma_addr, EXYNOS_S2MPU_GRANULE) ||
++	    !IS_ALIGNED((u64)size, EXYNOS_S2MPU_GRANULE))
++		return -EINVAL;
+ 	if (check_add_overflow((u64)dma_addr, (u64)size, &end))
+ 		return -EOVERFLOW;
+-
+-	*first = round_down(dma_addr, (dma_addr_t)EXYNOS_S2MPU_GRANULE);
+-	*last = round_up(end, (u64)EXYNOS_S2MPU_GRANULE);
+-
+-	if (*first < EXYNOS_S2MPU_LOW_RAM_BASE ||
+-	    *last > EXYNOS_S2MPU_LOW_RAM_END)
++	if ((u64)dma_addr < EXYNOS_S2MPU_LOW_RAM_BASE ||
++	    end > EXYNOS_S2MPU_LOW_RAM_END)
+ 		return -ERANGE;
+ 
++	*first_idx = ((u64)dma_addr - EXYNOS_S2MPU_LOW_RAM_BASE) /
++		     EXYNOS_S2MPU_GRANULE;
++	*nr_granules = size / EXYNOS_S2MPU_GRANULE;
+ 	return 0;
+ }
+ 
+-static int brcmf_s2mpu_grant(struct device *dev, dma_addr_t dma_addr,
+-			     size_t size)
++static inline dma_addr_t brcmf_s2mpu_idx_to_addr(u32 idx)
+ {
+-	dma_addr_t first;
+-	dma_addr_t last;
+-	dma_addr_t addr;
+-	unsigned long flags;
++	return (dma_addr_t)(EXYNOS_S2MPU_LOW_RAM_BASE +
++			    (u64)idx * EXYNOS_S2MPU_GRANULE);
++}
++
++static int brcmf_s2mpu_grant_locked(struct device *dev, u32 first_idx,
++				    u32 nr_granules, u8 expected_owner)
++{
++	u32 i;
+ 	unsigned long hvc_ret;
+-	u32 index;
+ 	int ret;
+ 
+-	ret = brcmf_s2mpu_bounds(dma_addr, size, &first, &last);
+-	if (ret) {
+-		dev_err(dev, "S2MPU cannot cover DMA %pad+%zu: %d\n",
+-			&dma_addr, size, ret);
+-		return ret;
+-	}
++	for (i = 0; i < nr_granules; i++) {
++		u32 idx = first_idx + i;
++		struct brcmf_s2mpu_granule *g = &brcmf_s2mpu_granules[idx];
+ 
+-	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
+-	for (addr = first; addr < last; addr += EXYNOS_S2MPU_GRANULE) {
+-		index = (addr - EXYNOS_S2MPU_LOW_RAM_BASE) /
+-			EXYNOS_S2MPU_GRANULE;
+-		if (brcmf_s2mpu_refs[index] == U32_MAX) {
++		if (g->owner_type != expected_owner) {
++			ret = -EACCES;
++			goto rollback;
++		}
++		if (g->refs == U32_MAX) {
+ 			ret = -EOVERFLOW;
+ 			goto rollback;
+ 		}
+-		if (!brcmf_s2mpu_refs[index]) {
+-			hvc_ret = brcmf_s2mpu_hvc(addr,
+-						 EXYNOS_S2MPU_READ_WRITE);
++		if (!g->refs) {
++			dma_addr_t addr = brcmf_s2mpu_idx_to_addr(idx);
++
++			hvc_ret = brcmf_s2mpu_hvc(addr, EXYNOS_S2MPU_READ_WRITE);
+ 			if (hvc_ret) {
+ 				dev_err(dev,
+-					"S2MPU grant failed for %pad: 0x%lx\n",
+-					&addr, hvc_ret);
++					"S2MPU grant failed for granule %u: 0x%lx\n",
++					idx, hvc_ret);
+ 				ret = -EIO;
+ 				goto rollback;
+ 			}
+ 		}
+-		brcmf_s2mpu_refs[index]++;
++		g->refs++;
+ 	}
+-	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
+ 
+-	pr_info_once("brcmfmac: Exynos990 HSI1 S2MPU DMA grants enabled\n");
++	pr_info_once("brcmfmac: Exynos990 HSI1 S2MPU isolated 64 KiB DMA pool active\n");
+ 	return 0;
+ 
+ rollback:
+-	while (addr > first) {
+-		addr -= EXYNOS_S2MPU_GRANULE;
+-		index = (addr - EXYNOS_S2MPU_LOW_RAM_BASE) /
+-			EXYNOS_S2MPU_GRANULE;
+-		brcmf_s2mpu_refs[index]--;
+-		if (!brcmf_s2mpu_refs[index])
+-			brcmf_s2mpu_hvc(addr, EXYNOS_S2MPU_NO_ACCESS);
++	while (i > 0) {
++		u32 idx;
++		struct brcmf_s2mpu_granule *g;
++
++		i--;
++		idx = first_idx + i;
++		g = &brcmf_s2mpu_granules[idx];
++		g->refs--;
++		if (!g->refs)
++			brcmf_s2mpu_hvc(brcmf_s2mpu_idx_to_addr(idx),
++					EXYNOS_S2MPU_NO_ACCESS);
+ 	}
+-	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
+ 	return ret;
+ }
+ 
+-static void brcmf_s2mpu_revoke(struct device *dev, dma_addr_t dma_addr,
+-			       size_t size)
++static void brcmf_s2mpu_revoke_locked(struct device *dev, u32 first_idx,
++				      u32 nr_granules, u8 expected_owner)
+ {
+-	dma_addr_t first;
+-	dma_addr_t last;
+-	dma_addr_t addr;
+-	unsigned long flags;
+-	unsigned long hvc_ret;
+-	u32 index;
+-	int ret;
++	u32 i;
+ 
+-	ret = brcmf_s2mpu_bounds(dma_addr, size, &first, &last);
+-	if (ret) {
+-		dev_err(dev, "S2MPU cannot revoke DMA %pad+%zu: %d\n",
+-			&dma_addr, size, ret);
+-		return;
+-	}
++	for (i = 0; i < nr_granules; i++) {
++		u32 idx = first_idx + i;
++		struct brcmf_s2mpu_granule *g = &brcmf_s2mpu_granules[idx];
++		unsigned long hvc_ret;
+ 
+-	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
+-	for (addr = first; addr < last; addr += EXYNOS_S2MPU_GRANULE) {
+-		index = (addr - EXYNOS_S2MPU_LOW_RAM_BASE) /
+-			EXYNOS_S2MPU_GRANULE;
+-		if (!brcmf_s2mpu_refs[index]) {
+-			dev_warn(dev, "unbalanced S2MPU revoke for %pad\n",
+-				 &addr);
++		if (g->owner_type != expected_owner || !g->refs) {
++			dev_warn(dev, "unbalanced S2MPU revoke for granule %u\n",
++				 idx);
+ 			continue;
+ 		}
+-
+-		brcmf_s2mpu_refs[index]--;
+-		if (!brcmf_s2mpu_refs[index]) {
+-			hvc_ret = brcmf_s2mpu_hvc(addr,
++		g->refs--;
++		if (!g->refs) {
++			hvc_ret = brcmf_s2mpu_hvc(brcmf_s2mpu_idx_to_addr(idx),
+ 						  EXYNOS_S2MPU_NO_ACCESS);
+ 			if (hvc_ret) {
+ 				dev_err(dev,
+-					"S2MPU revoke failed for %pad: 0x%lx\n",
+-					&addr, hvc_ret);
+-				brcmf_s2mpu_refs[index]++;
++					"S2MPU revoke failed for granule %u: 0x%lx\n",
++					idx, hvc_ret);
++				g->refs++;
+ 			}
+ 		}
+ 	}
+-	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
+ }
+ 
+ void *brcmf_dma_alloc_coherent(struct device *dev, size_t size,
+ 			       dma_addr_t *dma_handle, gfp_t gfp)
+ {
++	size_t alloc_size;
+ 	void *cpu_addr;
++	u32 first_idx, nr, i;
++	unsigned long flags;
++	int ret;
+ 
+-	cpu_addr = dma_alloc_attrs(dev, size, dma_handle, gfp, 0);
+-	if (!cpu_addr || !brcmf_s2mpu_required(dev))
+-		return cpu_addr;
++	if (!brcmf_s2mpu_required(dev))
++		return dma_alloc_attrs(dev, size, dma_handle, gfp, 0);
+ 
+-	if (brcmf_s2mpu_grant(dev, *dma_handle, size)) {
+-		dma_free_attrs(dev, size, cpu_addr, *dma_handle, 0);
++	if (!size || size > SIZE_MAX - EXYNOS_S2MPU_GRANULE)
++		return NULL;
++
++	alloc_size = round_up(size, EXYNOS_S2MPU_GRANULE);
++	cpu_addr = dma_alloc_attrs(dev, alloc_size, dma_handle, gfp, 0);
++	if (!cpu_addr)
++		return NULL;
++
++	ret = brcmf_s2mpu_bounds_exact(*dma_handle, alloc_size, &first_idx, &nr);
++	if (ret) {
++		dev_err(dev,
++			"S2MPU rejected unaligned/out-of-range coherent alloc (%zu B): %d\n",
++			alloc_size, ret);
++		dma_free_attrs(dev, alloc_size, cpu_addr, *dma_handle, 0);
++		return NULL;
++	}
++
++	memzero_explicit(cpu_addr, alloc_size);
++
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	for (i = 0; i < nr; i++) {
++		if (brcmf_s2mpu_granules[first_idx + i].owner_type != S2MPU_OWNER_NONE) {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			dev_err(dev, "S2MPU coherent granule %u collision\n",
++				first_idx + i);
++			dma_free_attrs(dev, alloc_size, cpu_addr, *dma_handle, 0);
++			return NULL;
++		}
++	}
++	for (i = 0; i < nr; i++) {
++		brcmf_s2mpu_granules[first_idx + i].owner_type = S2MPU_OWNER_COHERENT;
++		brcmf_s2mpu_granules[first_idx + i].owner_ptr = cpu_addr;
++	}
++	ret = brcmf_s2mpu_grant_locked(dev, first_idx, nr, S2MPU_OWNER_COHERENT);
++	if (ret) {
++		for (i = 0; i < nr; i++) {
++			brcmf_s2mpu_granules[first_idx + i].owner_type = S2MPU_OWNER_NONE;
++			brcmf_s2mpu_granules[first_idx + i].owner_ptr = NULL;
++		}
++		spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++		dma_free_attrs(dev, alloc_size, cpu_addr, *dma_handle, 0);
+ 		return NULL;
+ 	}
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
+ 
+ 	return cpu_addr;
+ }
+@@ -208,34 +297,387 @@ void *brcmf_dma_alloc_coherent(struct device *dev, size_t size,
+ void brcmf_dma_free_coherent(struct device *dev, size_t size,
+ 			     void *cpu_addr, dma_addr_t dma_handle)
+ {
+-	if (brcmf_s2mpu_required(dev))
+-		brcmf_s2mpu_revoke(dev, dma_handle, size);
+-	dma_free_attrs(dev, size, cpu_addr, dma_handle, 0);
++	size_t alloc_size;
++	u32 first_idx, nr, i;
++	unsigned long flags;
++
++	if (!brcmf_s2mpu_required(dev)) {
++		dma_free_attrs(dev, size, cpu_addr, dma_handle, 0);
++		return;
++	}
++
++	if (!size || size > SIZE_MAX - EXYNOS_S2MPU_GRANULE)
++		return;
++
++	alloc_size = round_up(size, EXYNOS_S2MPU_GRANULE);
++	if (brcmf_s2mpu_bounds_exact(dma_handle, alloc_size, &first_idx, &nr)) {
++		dev_err(dev, "S2MPU invalid coherent free (%zu B)\n", alloc_size);
++		return;
++	}
++
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	brcmf_s2mpu_revoke_locked(dev, first_idx, nr, S2MPU_OWNER_COHERENT);
++	for (i = 0; i < nr; i++) {
++		if (!brcmf_s2mpu_granules[first_idx + i].refs) {
++			brcmf_s2mpu_granules[first_idx + i].owner_type = S2MPU_OWNER_NONE;
++			brcmf_s2mpu_granules[first_idx + i].owner_ptr = NULL;
++		}
++	}
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++	memzero_explicit(cpu_addr, alloc_size);
++	dma_free_attrs(dev, alloc_size, cpu_addr, dma_handle, 0);
++}
++
++static struct brcmf_s2mpu_slab *brcmf_s2mpu_alloc_slab(struct device *dev)
++{
++	struct brcmf_s2mpu_slab *slab;
++	u32 idx, nr;
++	int ret;
++
++	slab = kzalloc(sizeof(*slab), GFP_ATOMIC);
++	if (!slab)
++		return NULL;
++
++	slab->cpu_addr = dma_alloc_attrs(dev, EXYNOS_S2MPU_GRANULE,
++					 &slab->dma_addr, GFP_ATOMIC, 0);
++	if (!slab->cpu_addr) {
++		kfree(slab);
++		return NULL;
++	}
++
++	ret = brcmf_s2mpu_bounds_exact(slab->dma_addr, EXYNOS_S2MPU_GRANULE,
++				       &idx, &nr);
++	if (ret || nr != 1) {
++		dev_err_ratelimited(dev,
++				    "S2MPU rejected unaligned/out-of-range bounce slab: %d\n",
++				    ret);
++		dma_free_attrs(dev, EXYNOS_S2MPU_GRANULE, slab->cpu_addr,
++			       slab->dma_addr, 0);
++		kfree(slab);
++		return NULL;
++	}
++
++	memzero_explicit(slab->cpu_addr, EXYNOS_S2MPU_GRANULE);
++	INIT_LIST_HEAD(&slab->node);
++	slab->dev = dev;
++	slab->granule_index = idx;
++	return slab;
++}
++
++static dma_addr_t brcmf_dma_map_large_bounce(struct device *dev, void *cpu_addr,
++					     size_t size,
++					     enum dma_data_direction direction)
++{
++	struct brcmf_s2mpu_large_buf *lb;
++	size_t alloc_size;
++	u32 first_idx, nr, i;
++	unsigned long flags;
++	int ret;
++
++	if (size > BRCMF_S2MPU_MAX_LARGE_BOUNCE)
++		return DMA_MAPPING_ERROR;
++
++	alloc_size = round_up(size, EXYNOS_S2MPU_GRANULE);
++	lb = kzalloc(sizeof(*lb), GFP_ATOMIC);
++	if (!lb)
++		return DMA_MAPPING_ERROR;
++
++	lb->cpu_addr = dma_alloc_attrs(dev, alloc_size, &lb->dma_addr,
++				       GFP_ATOMIC, 0);
++	if (!lb->cpu_addr) {
++		kfree(lb);
++		return DMA_MAPPING_ERROR;
++	}
++
++	ret = brcmf_s2mpu_bounds_exact(lb->dma_addr, alloc_size, &first_idx, &nr);
++	if (ret) {
++		dma_free_attrs(dev, alloc_size, lb->cpu_addr, lb->dma_addr, 0);
++		kfree(lb);
++		return DMA_MAPPING_ERROR;
++	}
++
++	memzero_explicit(lb->cpu_addr, alloc_size);
++	if (direction == DMA_TO_DEVICE || direction == DMA_BIDIRECTIONAL)
++		memcpy(lb->cpu_addr, cpu_addr, size);
++	dma_wmb();
++
++	lb->dev = dev;
++	lb->orig_cpu_addr = cpu_addr;
++	lb->alloc_size = alloc_size;
++	lb->mapped_size = size;
++	lb->dir = direction;
++
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	for (i = 0; i < nr; i++) {
++		if (brcmf_s2mpu_granules[first_idx + i].owner_type != S2MPU_OWNER_NONE) {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			memzero_explicit(lb->cpu_addr, alloc_size);
++			dma_free_attrs(dev, alloc_size, lb->cpu_addr,
++				       lb->dma_addr, 0);
++			kfree(lb);
++			return DMA_MAPPING_ERROR;
++		}
++	}
++	for (i = 0; i < nr; i++) {
++		brcmf_s2mpu_granules[first_idx + i].owner_type = S2MPU_OWNER_BOUNCE_LARGE;
++		brcmf_s2mpu_granules[first_idx + i].owner_ptr = lb;
++	}
++	ret = brcmf_s2mpu_grant_locked(dev, first_idx, nr, S2MPU_OWNER_BOUNCE_LARGE);
++	if (ret) {
++		for (i = 0; i < nr; i++) {
++			brcmf_s2mpu_granules[first_idx + i].owner_type = S2MPU_OWNER_NONE;
++			brcmf_s2mpu_granules[first_idx + i].owner_ptr = NULL;
++		}
++		spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++		memzero_explicit(lb->cpu_addr, alloc_size);
++		dma_free_attrs(dev, alloc_size, lb->cpu_addr, lb->dma_addr, 0);
++		kfree(lb);
++		return DMA_MAPPING_ERROR;
++	}
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++	return lb->dma_addr;
+ }
+ 
+ dma_addr_t brcmf_dma_map_single(struct device *dev, void *cpu_addr,
+ 				size_t size,
+ 				enum dma_data_direction direction)
+ {
+-	dma_addr_t dma_addr;
++	struct brcmf_s2mpu_slab *slab = NULL, *new_slab = NULL;
++	int slot_idx = -1;
++	void *slot_cpu;
++	dma_addr_t slot_dma;
++	unsigned long flags;
++	bool need_alloc = false;
++	int ret;
+ 
+-	dma_addr = dma_map_single_attrs(dev, cpu_addr, size, direction, 0);
+-	if (dma_mapping_error(dev, dma_addr) || !brcmf_s2mpu_required(dev))
+-		return dma_addr;
++	if (!brcmf_s2mpu_required(dev))
++		return dma_map_single_attrs(dev, cpu_addr, size, direction, 0);
+ 
+-	if (brcmf_s2mpu_grant(dev, dma_addr, size)) {
+-		dma_unmap_single_attrs(dev, dma_addr, size, direction, 0);
++	if (!cpu_addr || !size)
+ 		return DMA_MAPPING_ERROR;
++
++	if (size > BRCMF_S2MPU_SLOT_SIZE)
++		return brcmf_dma_map_large_bounce(dev, cpu_addr, size, direction);
++
++retry_find:
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	list_for_each_entry(slab, &brcmf_s2mpu_slabs, node) {
++		if (slab->dev == dev && slab->active_slots < BRCMF_S2MPU_SLOTS_PER_SLAB) {
++			unsigned int s;
++
++			for (s = 0; s < BRCMF_S2MPU_SLOTS_PER_SLAB; s++) {
++				if (!slab->slots[s].in_use) {
++					slot_idx = (int)s;
++					break;
++				}
++			}
++			if (slot_idx >= 0)
++				break;
++		}
+ 	}
+ 
+-	return dma_addr;
++	if (slot_idx < 0) {
++		need_alloc = (brcmf_s2mpu_slab_count < BRCMF_S2MPU_MAX_BOUNCE_SLABS);
++		spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++		if (!need_alloc || new_slab) {
++			if (new_slab) {
++				dma_free_attrs(dev, EXYNOS_S2MPU_GRANULE,
++					       new_slab->cpu_addr,
++					       new_slab->dma_addr, 0);
++				kfree(new_slab);
++			}
++			dev_err_ratelimited(dev,
++					    "S2MPU bounce pool exhausted (fail closed)\n");
++			return DMA_MAPPING_ERROR;
++		}
++
++		new_slab = brcmf_s2mpu_alloc_slab(dev);
++		if (!new_slab)
++			return DMA_MAPPING_ERROR;
++
++		spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++		if (brcmf_s2mpu_slab_count < BRCMF_S2MPU_MAX_BOUNCE_SLABS &&
++		    brcmf_s2mpu_granules[new_slab->granule_index].owner_type ==
++		    S2MPU_OWNER_NONE) {
++			brcmf_s2mpu_granules[new_slab->granule_index].owner_type =
++				S2MPU_OWNER_BOUNCE_SLAB;
++			brcmf_s2mpu_granules[new_slab->granule_index].owner_ptr =
++				new_slab;
++			list_add(&new_slab->node, &brcmf_s2mpu_slabs);
++			brcmf_s2mpu_slab_count++;
++			slab = new_slab;
++			new_slab = NULL;
++			slot_idx = 0;
++		} else {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			dma_free_attrs(dev, EXYNOS_S2MPU_GRANULE,
++				       new_slab->cpu_addr, new_slab->dma_addr, 0);
++			kfree(new_slab);
++			new_slab = NULL;
++			goto retry_find;
++		}
++	}
++
++	/* Reserve slot and grant 64 KiB granule if 0 -> 1 active slots */
++	slot_cpu = (u8 *)slab->cpu_addr + (size_t)slot_idx * BRCMF_S2MPU_SLOT_SIZE;
++	slot_dma = slab->dma_addr + (dma_addr_t)slot_idx * BRCMF_S2MPU_SLOT_SIZE;
++
++	memzero_explicit(slot_cpu, BRCMF_S2MPU_SLOT_SIZE);
++	if (direction == DMA_TO_DEVICE || direction == DMA_BIDIRECTIONAL)
++		memcpy(slot_cpu, cpu_addr, size);
++	dma_wmb();
++
++	if (slab->active_slots == 0) {
++		ret = brcmf_s2mpu_grant_locked(dev, slab->granule_index, 1,
++					       S2MPU_OWNER_BOUNCE_SLAB);
++		if (ret) {
++			memzero_explicit(slot_cpu, BRCMF_S2MPU_SLOT_SIZE);
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			return DMA_MAPPING_ERROR;
++		}
++	}
++
++	slab->slots[slot_idx].orig_cpu_addr = cpu_addr;
++	slab->slots[slot_idx].mapped_size = size;
++	slab->slots[slot_idx].dir = direction;
++	slab->slots[slot_idx].in_use = true;
++	slab->active_slots++;
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++	return slot_dma;
+ }
+ 
+ void brcmf_dma_unmap_single(struct device *dev, dma_addr_t dma_addr,
+ 			    size_t size,
+ 			    enum dma_data_direction direction)
+ {
+-	if (brcmf_s2mpu_required(dev))
+-		brcmf_s2mpu_revoke(dev, dma_addr, size);
+-	dma_unmap_single_attrs(dev, dma_addr, size, direction, 0);
++	u32 g_idx;
++	unsigned long flags;
++	struct brcmf_s2mpu_granule *g;
++
++	if (!brcmf_s2mpu_required(dev)) {
++		dma_unmap_single_attrs(dev, dma_addr, size, direction, 0);
++		return;
++	}
++
++	if ((u64)dma_addr < EXYNOS_S2MPU_LOW_RAM_BASE ||
++	    (u64)dma_addr >= EXYNOS_S2MPU_LOW_RAM_END) {
++		dev_warn_ratelimited(dev, "S2MPU unmap out-of-range DMA handle\n");
++		return;
++	}
++
++	g_idx = ((u64)dma_addr - EXYNOS_S2MPU_LOW_RAM_BASE) / EXYNOS_S2MPU_GRANULE;
++
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	g = &brcmf_s2mpu_granules[g_idx];
++
++	if (g->owner_type == S2MPU_OWNER_BOUNCE_SLAB) {
++		struct brcmf_s2mpu_slab *slab = g->owner_ptr;
++		size_t offset = (u64)dma_addr & (EXYNOS_S2MPU_GRANULE - 1);
++		unsigned int slot_idx;
++		struct brcmf_s2mpu_slot *slot;
++		void *slot_cpu;
++
++		if (!slab || !IS_ALIGNED(offset, BRCMF_S2MPU_SLOT_SIZE)) {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			dev_warn_ratelimited(dev, "S2MPU unmap misaligned bounce slot\n");
++			return;
++		}
++		slot_idx = offset / BRCMF_S2MPU_SLOT_SIZE;
++		slot = &slab->slots[slot_idx];
++		if (!slot->in_use) {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			dev_warn_ratelimited(dev, "S2MPU double unmap on bounce slot\n");
++			return;
++		}
++
++		slot_cpu = (u8 *)slab->cpu_addr + offset;
++		if (slot->dir == DMA_FROM_DEVICE || slot->dir == DMA_BIDIRECTIONAL) {
++			size_t copy_len = min(size, slot->mapped_size);
++
++			dma_rmb();
++			memcpy(slot->orig_cpu_addr, slot_cpu, copy_len);
++		}
++		memzero_explicit(slot_cpu, BRCMF_S2MPU_SLOT_SIZE);
++		slot->orig_cpu_addr = NULL;
++		slot->mapped_size = 0;
++		slot->in_use = false;
++		slab->active_slots--;
++
++		if (slab->active_slots == 0)
++			brcmf_s2mpu_revoke_locked(dev, slab->granule_index, 1,
++						  S2MPU_OWNER_BOUNCE_SLAB);
++
++		spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++		return;
++	}
++
++	if (g->owner_type == S2MPU_OWNER_BOUNCE_LARGE) {
++		struct brcmf_s2mpu_large_buf *lb = g->owner_ptr;
++		u32 nr, i;
++
++		if (!lb || lb->dma_addr != dma_addr) {
++			spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++			dev_warn_ratelimited(dev, "S2MPU unmap invalid large bounce handle\n");
++			return;
++		}
++		nr = lb->alloc_size / EXYNOS_S2MPU_GRANULE;
++		if (lb->dir == DMA_FROM_DEVICE || lb->dir == DMA_BIDIRECTIONAL) {
++			size_t copy_len = min(size, lb->mapped_size);
++
++			dma_rmb();
++			memcpy(lb->orig_cpu_addr, lb->cpu_addr, copy_len);
++		}
++		memzero_explicit(lb->cpu_addr, lb->alloc_size);
++		brcmf_s2mpu_revoke_locked(dev, g_idx, nr, S2MPU_OWNER_BOUNCE_LARGE);
++		for (i = 0; i < nr; i++) {
++			if (!brcmf_s2mpu_granules[g_idx + i].refs) {
++				brcmf_s2mpu_granules[g_idx + i].owner_type = S2MPU_OWNER_NONE;
++				brcmf_s2mpu_granules[g_idx + i].owner_ptr = NULL;
++			}
++		}
++		spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++		dma_free_attrs(dev, lb->alloc_size, lb->cpu_addr, lb->dma_addr, 0);
++		kfree(lb);
++		return;
++	}
++
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++	dev_warn_ratelimited(dev, "S2MPU unmap of non-pool DMA address rejected\n");
++}
++
++void brcmf_s2mpu_cleanup_dev(struct device *dev)
++{
++	LIST_HEAD(to_free);
++	struct brcmf_s2mpu_slab *slab, *tmp;
++	unsigned long flags;
++
++	if (!brcmf_s2mpu_required(dev))
++		return;
++
++	spin_lock_irqsave(&brcmf_s2mpu_lock, flags);
++	list_for_each_entry_safe(slab, tmp, &brcmf_s2mpu_slabs, node) {
++		struct brcmf_s2mpu_granule *g =
++			&brcmf_s2mpu_granules[slab->granule_index];
++
++		if (slab->dev == dev && slab->active_slots == 0 && g->refs == 0) {
++			list_move(&slab->node, &to_free);
++			brcmf_s2mpu_slab_count--;
++			g->owner_type = S2MPU_OWNER_NONE;
++			g->owner_ptr = NULL;
++		}
++	}
++	spin_unlock_irqrestore(&brcmf_s2mpu_lock, flags);
++
++	list_for_each_entry_safe(slab, tmp, &to_free, node) {
++		list_del(&slab->node);
++		memzero_explicit(slab->cpu_addr, EXYNOS_S2MPU_GRANULE);
++		dma_free_attrs(slab->dev, EXYNOS_S2MPU_GRANULE,
++			       slab->cpu_addr, slab->dma_addr, 0);
++		kfree(slab);
++	}
+ }
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.h
+index 8f2a2d63c..553541245 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.h
+@@ -1,6 +1,9 @@
+ /* SPDX-License-Identifier: ISC */
+ /*
+- * Exynos990 HSI1 S2MPU-aware DMA wrappers for the z3s BCM4375 port.
++ * Exynos990 HSI1 S2MPU-aware DMA wrappers for the BCM4375 port.
++ *
++ * Isolates all Wi-Fi DMA into dedicated 64 KiB-aligned, 64 KiB-exclusive
++ * allocations and bounce buffers (N-001) with fail-closed revocation (N-002).
+  */
+ 
+ #ifndef BRCMFMAC_S2MPU_H
+@@ -18,6 +21,7 @@ dma_addr_t brcmf_dma_map_single(struct device *dev, void *cpu_addr,
+ void brcmf_dma_unmap_single(struct device *dev, dma_addr_t dma_addr,
+ 			    size_t size,
+ 			    enum dma_data_direction direction);
++void brcmf_s2mpu_cleanup_dev(struct device *dev);
+ 
+ /*
+  * bus.h includes this after the normal DMA API headers.  Restrict the

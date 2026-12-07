@@ -1,0 +1,307 @@
+From 1e123ef84fe2f3ac82b7ccd26af83b3fe5d6932b Mon Sep 17 00:00:00 2001
+From: Boros Maintainer <boros@local>
+Date: Mon, 7 Dec 2026 06:38:04 +0800
+Subject: [PATCH] input: uinput / tty: sysrq: confine unprivileged uinput to
+ OSK allowlist and exclude from SysRq (N-005)
+
+---
+ drivers/input/misc/uinput.c | 135 ++++++++++++++++++++++++++++++++++++
+ drivers/tty/sysrq.c         |   4 ++
+ include/linux/input.h       |   1 +
+ 3 files changed, 140 insertions(+)
+
+diff --git a/drivers/input/misc/uinput.c b/drivers/input/misc/uinput.c
+index 0e9544a98..fc5cd6be1 100644
+--- a/drivers/input/misc/uinput.c
++++ b/drivers/input/misc/uinput.c
+@@ -19,6 +19,7 @@
+  *		- first public version
+  */
+ #include <uapi/linux/uinput.h>
++#include <linux/capability.h>
+ #include <linux/poll.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+@@ -70,8 +71,28 @@ struct uinput_device {
+ 	struct uinput_request	*requests[UINPUT_NUM_REQUESTS];
+ 	wait_queue_head_t	requests_waitq;
+ 	spinlock_t		requests_lock;
++	bool			unprivileged;
++	unsigned int		ctrl_down_mask;
+ };
+ 
++static bool uinput_unprivileged_ev_allowed(unsigned long ev)
++{
++	return ev == EV_SYN || ev == EV_KEY || ev == EV_REP;
++}
++
++/* Narrow OSK keyboard allowlist for unprivileged (!CAP_SYS_ADMIN) openers (N-005). */
++static bool uinput_unprivileged_key_allowed(unsigned long code)
++{
++	if (code >= KEY_ESC && code <= KEY_RIGHTSHIFT)
++		return true;
++	if (code == KEY_SPACE || code == KEY_CAPSLOCK ||
++	    code == KEY_102ND || code == KEY_RIGHTCTRL)
++		return true;
++	if (code >= KEY_HOME && code <= KEY_DELETE)
++		return true;
++	return false;
++}
++
+ static int uinput_dev_event(struct input_dev *dev,
+ 			    unsigned int type, unsigned int code, int value)
+ {
+@@ -378,6 +399,11 @@ static int uinput_create_device(struct uinput_device *udev)
+ 
+ 	dev->event = uinput_dev_event;
+ 
++	if (udev->unprivileged && udev->ff_effects_max)
++		return -EPERM;
++
++	udev->ctrl_down_mask = 0;
++	udev->dev->untrusted_virtual = udev->unprivileged;
+ 	input_set_drvdata(udev->dev, udev);
+ 
+ 	error = input_register_device(udev->dev);
+@@ -409,6 +435,7 @@ static int uinput_open(struct inode *inode, struct file *file)
+ 	init_waitqueue_head(&newdev->requests_waitq);
+ 	init_waitqueue_head(&newdev->waitq);
+ 	newdev->state = UIST_NEW_DEVICE;
++	newdev->unprivileged = !capable(CAP_SYS_ADMIN);
+ 
+ 	file->private_data = newdev;
+ 	stream_open(inode, file);
+@@ -565,6 +592,11 @@ static int uinput_setup_device_legacy(struct uinput_device *udev,
+ 	if (IS_ERR(user_dev))
+ 		return PTR_ERR(user_dev);
+ 
++	if (udev->unprivileged && user_dev->ff_effects_max) {
++		retval = -EPERM;
++		goto exit;
++	}
++
+ 	udev->ff_effects_max = user_dev->ff_effects_max;
+ 
+ 	/* Ensure name is filled in */
+@@ -587,6 +619,12 @@ static int uinput_setup_device_legacy(struct uinput_device *udev,
+ 	dev->id.version	= user_dev->id.version;
+ 
+ 	for (i = 0; i < ABS_CNT; i++) {
++		if (udev->unprivileged &&
++		    (user_dev->absmax[i] || user_dev->absmin[i] ||
++		     user_dev->absfuzz[i] || user_dev->absflat[i])) {
++			retval = -EPERM;
++			goto exit;
++		}
+ 		input_abs_set_max(dev, i, user_dev->absmax[i]);
+ 		input_abs_set_min(dev, i, user_dev->absmin[i]);
+ 		input_abs_set_fuzz(dev, i, user_dev->absfuzz[i]);
+@@ -653,6 +691,43 @@ static ssize_t uinput_inject_events(struct uinput_device *udev,
+ 		if (input_event_from_user(buffer + bytes, &ev))
+ 			return -EFAULT;
+ 
++		if (udev->unprivileged) {
++			if (ev.type == EV_SYN) {
++				if (ev.code != SYN_REPORT || ev.value != 0) {
++					pr_warn_ratelimited("uinput: unprivileged EV_SYN code=%u value=%d rejected\n",
++							    ev.code, ev.value);
++					return -EPERM;
++				}
++			} else if (ev.type == EV_KEY) {
++				if (!uinput_unprivileged_key_allowed(ev.code) ||
++				    ev.value < 0 || ev.value > 2) {
++					pr_warn_ratelimited("uinput: unprivileged EV_KEY code=%u value=%d rejected\n",
++							    ev.code, ev.value);
++					return -EPERM;
++				}
++				if (ev.code == KEY_DELETE && ev.value != 0 &&
++				    udev->ctrl_down_mask) {
++					pr_warn_ratelimited("uinput: unprivileged Ctrl+Delete rejected\n");
++					return -EPERM;
++				}
++				if (ev.code == KEY_LEFTCTRL) {
++					if (ev.value)
++						udev->ctrl_down_mask |= BIT(0);
++					else
++						udev->ctrl_down_mask &= ~BIT(0);
++				} else if (ev.code == KEY_RIGHTCTRL) {
++					if (ev.value)
++						udev->ctrl_down_mask |= BIT(1);
++					else
++						udev->ctrl_down_mask &= ~BIT(1);
++				}
++			} else {
++				pr_warn_ratelimited("uinput: unprivileged event type=%u rejected\n",
++						    ev.type);
++				return -EPERM;
++			}
++		}
++
+ 		timestamp = ktime_set(ev.input_event_sec, ev.input_event_usec * NSEC_PER_USEC);
+ 		if (is_valid_timestamp(timestamp))
+ 			input_set_timestamp(udev->dev, timestamp);
+@@ -951,42 +1026,82 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 	/* UI_ABS_SETUP is handled in the variable size ioctls */
+ 
+ 	case UI_SET_EVBIT:
++		if (udev->unprivileged && !uinput_unprivileged_ev_allowed(arg)) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, evbit, EV_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_KEYBIT:
++		if (udev->unprivileged && !uinput_unprivileged_key_allowed(arg)) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, keybit, KEY_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_RELBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, relbit, REL_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_ABSBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, absbit, ABS_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_MSCBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, mscbit, MSC_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_LEDBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, ledbit, LED_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_SNDBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, sndbit, SND_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_FFBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, ffbit, FF_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_SWBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, swbit, SW_MAX);
+ 		goto out;
+ 
+ 	case UI_SET_PROPBIT:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_set_bit(arg, propbit, INPUT_PROP_MAX);
+ 		goto out;
+ 
+@@ -1007,6 +1122,10 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 		goto out;
+ 
+ 	case UI_BEGIN_FF_UPLOAD:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_ff_upload_from_user(p, &ff_up);
+ 		if (retval)
+ 			goto out;
+@@ -1029,6 +1148,10 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 		goto out;
+ 
+ 	case UI_BEGIN_FF_ERASE:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		if (copy_from_user(&ff_erase, p, sizeof(ff_erase))) {
+ 			retval = -EFAULT;
+ 			goto out;
+@@ -1050,6 +1173,10 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 		goto out;
+ 
+ 	case UI_END_FF_UPLOAD:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_ff_upload_from_user(p, &ff_up);
+ 		if (retval)
+ 			goto out;
+@@ -1066,6 +1193,10 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 		goto out;
+ 
+ 	case UI_END_FF_ERASE:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		if (copy_from_user(&ff_erase, p, sizeof(ff_erase))) {
+ 			retval = -EFAULT;
+ 			goto out;
+@@ -1096,6 +1227,10 @@ static long uinput_ioctl_handler(struct file *file, unsigned int cmd,
+ 		goto out;
+ 
+ 	case UI_ABS_SETUP & ~IOCSIZE_MASK:
++		if (udev->unprivileged) {
++			retval = -EPERM;
++			goto out;
++		}
+ 		retval = uinput_abs_setup(udev, p, size);
+ 		goto out;
+ 	}
+diff --git a/drivers/tty/sysrq.c b/drivers/tty/sysrq.c
+index 930b04e3d..64704db43 100644
+--- a/drivers/tty/sysrq.c
++++ b/drivers/tty/sysrq.c
+@@ -972,6 +972,10 @@ static int sysrq_connect(struct input_handler *handler,
+ 	struct sysrq_state *sysrq;
+ 	int error;
+ 
++	/* Never attach SysRq to unprivileged virtual uinput devices (N-005). */
++	if (dev->untrusted_virtual)
++		return -ENODEV;
++
+ 	sysrq = kzalloc(sizeof(struct sysrq_state), GFP_KERNEL);
+ 	if (!sysrq)
+ 		return -ENOMEM;
+diff --git a/include/linux/input.h b/include/linux/input.h
+index cd866b020..f26cbb1a6 100644
+--- a/include/linux/input.h
++++ b/include/linux/input.h
+@@ -209,6 +209,7 @@ struct input_dev {
+ 	ktime_t timestamp[INPUT_CLK_MAX];
+ 
+ 	bool inhibited;
++	bool untrusted_virtual;
+ };
+ #define to_input_dev(d) container_of(d, struct input_dev, dev)
+ 

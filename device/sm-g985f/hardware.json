@@ -1,0 +1,29 @@
+{
+  "device_id": "sm-g985f",
+  "marketing_name": "Samsung Galaxy S20+",
+  "codename": "y2s",
+  "soc": "Samsung Exynos 990 (s5e9830)",
+  "arch": "arm64",
+  "bootloader_required": "LK3rd (fastboot)",
+  "boot_image": {
+    "header_version": 2,
+    "partition_name": "boot",
+    "partition_size_bytes": 59768832,
+    "pagesize": 2048,
+    "base": "0x00000000",
+    "kernel_offset": "0x87000000",
+    "ramdisk_offset": "0x11000000",
+    "second_offset": "0x00000000",
+    "tags_offset": "0x10000100",
+    "dtb_offset": "0x10000000",
+    "avb_hash_algorithm": "sha256"
+  },
+  "storage": {
+    "block_size_bytes": 4096,
+    "expected_disk_sectors": 249872384,
+    "userdata_partuuid": "52444e41-494f-2044-7573-657264617461",
+    "userdata_start_sector": 22802432,
+    "userdata_size_sectors": 227057664,
+    "rootfs_label": "naomi-root"
+  }
+}

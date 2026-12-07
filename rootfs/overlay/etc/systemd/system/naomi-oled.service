@@ -1,0 +1,16 @@
+[Unit]
+Description=Naomi Linux OLED Physical Power Control Driver (boros_oled)
+ConditionPathExists=/dev/fb0
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/modprobe boros_oled
+RemainAfterExit=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_SYS_MODULE
+
+[Install]
+WantedBy=multi-user.target

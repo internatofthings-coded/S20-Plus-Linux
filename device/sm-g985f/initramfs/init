@@ -1,0 +1,91 @@
+#!/bin/sh
+# Naomi Linux Public Edition — Generic ARM64 Initramfs Handoff
+# Discovers the Debian 13 ARM64 root filesystem by LABEL=naomi-root (or kernel cmdline root=).
+# Contains zero personal keys, zero passwords, and zero device-specific secrets.
+set -eu
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+log_kmsg() {
+    if [ -w /dev/kmsg ]; then
+        printf '<6>naomi-initramfs: %s\n' "$1" > /dev/kmsg 2>/dev/null || true
+    fi
+    printf 'naomi-initramfs: %s\n' "$1"
+}
+
+panic_shell() {
+    log_kmsg "FATAL: $1"
+    log_kmsg "Dropping to emergency initramfs shell (no network services active)."
+    exec /bin/sh
+}
+
+ROOT_SPEC=""
+if [ -r /proc/cmdline ]; then
+    CMDLINE="$(cat /proc/cmdline)"
+    for tok in $CMDLINE; do
+        case "$tok" in
+            root=*)
+                ROOT_SPEC="${tok#root=}"
+                ;;
+        esac
+    done
+fi
+
+resolve_root() {
+    if [ -n "$ROOT_SPEC" ]; then
+        case "$ROOT_SPEC" in
+            /dev/*)
+                [ -b "$ROOT_SPEC" ] && { printf '%s' "$ROOT_SPEC"; return 0; }
+                ;;
+            LABEL=*|PARTUUID=*|UUID=*)
+                blkid -t "$ROOT_SPEC" -o device 2>/dev/null | head -n 1
+                return 0
+                ;;
+        esac
+    fi
+    # Default: locate ext4 partition labeled naomi-root
+    dev="$(blkid -t LABEL=naomi-root -o device 2>/dev/null | head -n 1 || true)"
+    if [ -n "$dev" ]; then
+        printf '%s' "$dev"
+        return 0
+    fi
+    # Fallback: standard Samsung/Android userdata PARTUUID
+    blkid -t PARTUUID=52444e41-494f-2044-7573-657264617461 -o device 2>/dev/null | head -n 1 || true
+}
+
+log_kmsg "Searching for Naomi Linux root filesystem..."
+ROOT_DEV=""
+attempt=0
+while [ "$attempt" -lt 15 ]; do
+    ROOT_DEV="$(resolve_root || true)"
+    if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+        break
+    fi
+    ROOT_DEV=""
+    attempt=$((attempt + 1))
+    sleep 1
+done
+
+[ -n "$ROOT_DEV" ] || panic_shell "Root filesystem not found after 15s (expected LABEL=naomi-root)"
+
+log_kmsg "Mounting root filesystem $ROOT_DEV"
+mkdir -p /mnt/root
+mount -t ext4 -o ro "$ROOT_DEV" /mnt/root || panic_shell "Failed to mount $ROOT_DEV"
+
+if [ ! -f /mnt/root/etc/naomi-rootfs-ready ] || [ ! -x /mnt/root/sbin/init ]; then
+    umount /mnt/root 2>/dev/null || true
+    panic_shell "Target $ROOT_DEV does not contain a valid Naomi Linux rootfs (/etc/naomi-rootfs-ready missing)"
+fi
+
+mount -o remount,rw /mnt/root || panic_shell "Failed to remount $ROOT_DEV read-write"
+
+log_kmsg "Handing off to systemd (/sbin/init) on $ROOT_DEV"
+mount --move /dev /mnt/root/dev 2>/dev/null || umount /dev 2>/dev/null || true
+mount --move /proc /mnt/root/proc 2>/dev/null || umount /proc 2>/dev/null || true
+mount --move /sys /mnt/root/sys 2>/dev/null || umount /sys 2>/dev/null || true
+
+exec switch_root /mnt/root /sbin/init

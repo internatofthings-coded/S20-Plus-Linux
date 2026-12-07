@@ -1,0 +1,18 @@
+# Build outputs and temporary artifacts (never commit binaries or secrets)
+build/
+release-out/
+*.img
+*.ext4
+*.tar.zst
+*.tar.gz
+*.tar.xz
+*.cpio
+*.dtb
+*.ko
+*.o
+*.pyc
+__pycache__/
+*.key
+*.pem
+!*.pub.example
+.DS_Store

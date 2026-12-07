@@ -1,0 +1,10 @@
+# Licensing Overview
+
+Naomi Linux is a multi-licensed distribution:
+
+- **Kernel patches, device trees, kernel config, `boros_oled.c`, and `uniLoader` patches** (`kernel/`, `device/sm-g985f/uniloader/`): **GNU General Public License v2.0 only (`GPL-2.0-only`)**. Full text in [LICENSES/GPL-2.0-only.txt](LICENSES/GPL-2.0-only.txt).
+- **Installer, build scripts, userspace configurations, documentation, and tests** (`installer/`, `scripts/`, `rootfs/`, `security/`, `tests/`, `docs/`): **MIT License**. Full text in [LICENSES/MIT.txt](LICENSES/MIT.txt).
+- **Debian 13 (`trixie`) ARM64 packages** included in built root filesystem images: governed by their respective DFSG-compliant upstream and Debian licenses (see `/usr/share/doc/*/copyright` inside the rootfs and the CycloneDX SBOM).
+- **Proprietary firmware:** Excluded from this repository and all release artifacts. See [firmware/README.md](firmware/README.md).
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream provenance and attribution.

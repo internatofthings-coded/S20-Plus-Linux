@@ -1,0 +1,26 @@
+name: Static, Security, and Privacy Verification
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Static config & syntax validation
+        run: bash tests/test-static-config.sh
+
+      - name: Recursive secret & privacy scan
+        run: python3 security/audit-secret-scan.py .
+
+      - name: Installer offline security test suite (N-007/N-008/N-010)
+        run: python3 tests/test-installer-offline.py

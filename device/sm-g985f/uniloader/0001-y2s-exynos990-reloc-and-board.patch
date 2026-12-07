@@ -1,0 +1,111 @@
+diff --git a/arch/aarch64/load-kernel.c b/arch/aarch64/load-kernel.c
+index 8eee041..ec3bb91 100644
+--- a/arch/aarch64/load-kernel.c
++++ b/arch/aarch64/load-kernel.c
+@@ -4,14 +4,20 @@
+  * Copyright (c) 2026, Igor Belwon <igor.belwon@mentallysanemainliners.org>
+  */
+ 
++#include <lib/debug.h>
+ #include <main/boot.h>
+ #include <string.h>
+ 
+ void arch_load_kernel(void* kernel, void* dt, void* ramdisk)
+ {
++	printk(KERN_INFO, "[7AC] kernel copy START\n");
+ 	memcpy((void*)CONFIG_PAYLOAD_ENTRY, kernel, (unsigned long) &kernel_size);
++	printk(KERN_INFO, "[7AC] kernel copy DONE\n");
+ #ifndef CONFIG_RAMDISK_NO_COPY
++	printk(KERN_INFO, "[7AC] ramdisk copy START\n");
+ 	__optimized_memcpy((void*)CONFIG_RAMDISK_ENTRY, ramdisk, (unsigned long) &ramdisk_size);
++	printk(KERN_INFO, "[7AC] ramdisk copy DONE\n");
+ #endif
++	printk(KERN_INFO, "[7AC] kernel jump NEXT\n");
+ 	load_kernel_and_jump(dt, 0, 0, 0, (void*)CONFIG_PAYLOAD_ENTRY);
+ }
+diff --git a/arch/aarch64/reloc.S b/arch/aarch64/reloc.S
+index b6fb485..8de7801 100644
+--- a/arch/aarch64/reloc.S
++++ b/arch/aarch64/reloc.S
+@@ -25,18 +25,50 @@ ENTRY_ALIAS(_rel_stack_base)
+ ENTRY_ALIAS(_rel_stack_size)
+ 	.quad _reloc_size
+ 
++ENTRY_ALIAS(_rel_bss_target)
++	.quad __bss_start
++
+ ENTRY_ALIAS( _reloc_entry)
+ 	adr	x4, _start
+ 	ldr	x5, _rel_stack_base
+ 	cmp	x4, x5
+ 	beq	_entry
+-	ldr	x6,  _rel_stack_size
++	/* Copy initialized bytes only; _start clears BSS. */
++	/* Both addresses are link-time constants. */
++	ldr	x6, _rel_bss_target
++	sub	x6, x6, x5
++
++	/* Reject overlapping source and destination regions. */
++	/* Include the source relocation code before _start. */
++	adr	x8, _head
++	add	x9, x4, x6
++	add	x10, x5, x6
++
++	cmp	x8, x10
++	b.hs	_copy
++	cmp	x5, x9
++	b.hs	_copy
++	b	_reloc_unsafe
++
++_reloc_unsafe:
++	b	_reloc_unsafe
+ 
+ _copy:
++	cmp	x6, #16
++	b.lo	_copy_tail
+ 	ldp	x2, x3, [x4], #16
+ 	stp	x2, x3, [x5], #16
+-	subs	x6, x6, #16
+-	b.ne	_copy
++	sub	x6, x6, #16
++	b	_copy
++
++_copy_tail:
++	cbz	x6, _copy_done
++	ldrb	w2, [x4], #1
++	strb	w2, [x5], #1
++	sub	x6, x6, #1
++	b	_copy_tail
++
++_copy_done:
+ 	ldr	x5, _rel_stack_base
+ 
+ _entry:
+diff --git a/board/Kconfig b/board/Kconfig
+index bb4242b..f6c8b31 100644
+--- a/board/Kconfig
++++ b/board/Kconfig
+@@ -373,6 +373,11 @@ menu "Device Support"
+ 		help
+ 		  Say Y if you want to include support for Samsung Galaxy S9
+ 		  
++	config SAMSUNG_Y2S
++		bool "Samsung Galaxy S20+ (offline experiment)"
++		default n
++		depends on EXYNOS_990
++
+ 	config SAMSUNG_X1S
+ 		bool "Support for Samsung Galaxy S20"
+ 		default n
+diff --git a/board/Makefile b/board/Makefile
+index 8bb0b7b..a776a52 100644
+--- a/board/Makefile
++++ b/board/Makefile
+@@ -51,6 +51,7 @@ lib-$(CONFIG_SAMSUNG_ON7XELTE) += samsung/board-on7xelte.o
+ lib-$(CONFIG_SAMSUNG_R0Q) += samsung/board-r0q.o
+ lib-$(CONFIG_SAMSUNG_R8S) += samsung/board-r8s.o
+ lib-$(CONFIG_SAMSUNG_STARLTE) += samsung/board-starlte.o
++lib-$(CONFIG_SAMSUNG_Y2S) += samsung/board-y2s.o
+ lib-$(CONFIG_SAMSUNG_X1S) += samsung/board-x1s.o
+ lib-$(CONFIG_SAMSUNG_ZEROFLTE) += samsung/board-zeroflte.o
+ lib-$(CONFIG_SONY_PDX245) += sony/board-pdx245.o

@@ -1,0 +1,432 @@
+From 645f1d2df3bc7da93750001927dd0c0696d4cdd8 Mon Sep 17 00:00:00 2001
+From: Boros Maintainer <boros@local>
+Date: Mon, 7 Dec 2026 01:48:34 +0800
+Subject: [PATCH] power: supply: max77705_charger: enforce fail-closed disable,
+ teardown ordering, and readback verification (N-004)
+
+---
+ drivers/power/supply/max77705_charger.c | 228 +++++++++++++++++++++---
+ include/linux/power/max77705_charger.h  |   2 +
+ 2 files changed, 202 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/power/supply/max77705_charger.c b/drivers/power/supply/max77705_charger.c
+index e9bcaa2cf..ab8f40718 100644
+--- a/drivers/power/supply/max77705_charger.c
++++ b/drivers/power/supply/max77705_charger.c
+@@ -81,11 +81,15 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
+ 	unsigned int regval, irq_status;
+ 	int err;
+ 
++	if (READ_ONCE(chg->shutting_down))
++		return IRQ_HANDLED;
++
+ 	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
+ 	if (err < 0)
+ 		return IRQ_HANDLED;
+ 
+-	while (!(irq_status & BIT(MAX77705_AICL_I))) {
++	while (!READ_ONCE(chg->shutting_down) &&
++	       !(irq_status & BIT(MAX77705_AICL_I))) {
+ 		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
+ 		if (err < 0)
+ 			return IRQ_HANDLED;
+@@ -113,7 +117,8 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
+ {
+ 	struct max77705_charger_data *chg = irq_drv_data;
+ 
+-	queue_work(chg->wqueue, &chg->chgin_work);
++	if (!READ_ONCE(chg->shutting_down))
++		queue_work(chg->wqueue, &chg->chgin_work);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -138,29 +143,104 @@ static const struct regmap_irq_chip max77705_charger_irq_chip = {
+ 	.num_irqs		= ARRAY_SIZE(max77705_charger_irqs),
+ };
+ 
++#define MAX77705_DISABLE_RETRIES	3
++
++static int max77705_charger_force_disable_locked(struct max77705_charger_data *chg)
++{
++	unsigned int val = 1;
++	int attempt, err = -EIO;
++
++	for (attempt = 1; attempt <= MAX77705_DISABLE_RETRIES; attempt++) {
++		err = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
++					 MAX77705_CHGPROT_UNLOCKED);
++		if (err) {
++			dev_warn(chg->dev,
++				 "transient charger unlock failure (attempt %d/%d): %d\n",
++				 attempt, MAX77705_DISABLE_RETRIES, err);
++			continue;
++		}
++
++		err = regmap_field_write(chg->rfield[MAX77705_CHG_EN],
++					 MAX77705_CHG_DISABLE);
++		if (err) {
++			dev_warn(chg->dev,
++				 "transient charger disable write failure (attempt %d/%d): %d\n",
++				 attempt, MAX77705_DISABLE_RETRIES, err);
++			continue;
++		}
++
++		err = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &val);
++		if (err) {
++			dev_warn(chg->dev,
++				 "transient charger disable verify read failure (attempt %d/%d): %d\n",
++				 attempt, MAX77705_DISABLE_RETRIES, err);
++			continue;
++		}
++
++		if (val != MAX77705_CHG_DISABLE) {
++			err = -EIO;
++			dev_warn(chg->dev,
++				 "charger disable readback mismatch (attempt %d/%d): CHG_EN=%u\n",
++				 attempt, MAX77705_DISABLE_RETRIES, val);
++			continue;
++		}
++
++		if (attempt > 1 || chg->hw_disable_failed)
++			dev_info(chg->dev,
++				 "charger disable recovered after transient I2C failure (attempt %d/%d)\n",
++				 attempt, MAX77705_DISABLE_RETRIES);
++		chg->chg_enabled = false;
++		chg->hw_disable_failed = false;
++		return 0;
++	}
++
++	/* Never claim charging is disabled when write or readback verification failed. */
++	chg->chg_enabled = true;
++	chg->hw_disable_failed = true;
++	dev_crit(chg->dev,
++		 "SAFETY FAULT: persistent failure disabling charger after %d attempts (err=%d); CHG_EN unverified\n",
++		 MAX77705_DISABLE_RETRIES, err);
++	return err;
++}
++
+ static int max77705_charger_set_enable_locked(struct max77705_charger_data *chg,
+ 					      bool enable)
+ {
+ 	int rv;
+ 
+-	rv = regmap_field_write(chg->rfield[MAX77705_CHG_EN],
+-				enable ? 1 : MAX77705_CHG_DISABLE);
++	if (!enable)
++		return max77705_charger_force_disable_locked(chg);
++
++	if (chg->shutting_down)
++		return -ESHUTDOWN;
++
++	rv = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
+ 	if (rv) {
+-		dev_err(chg->dev, "unable to %s charger: %d\n",
+-			enable ? "enable" : "disable", rv);
++		dev_err(chg->dev, "unable to enable charger: %d\n", rv);
+ 		return rv;
+ 	}
+ 
+-	chg->chg_enabled = enable;
++	chg->chg_enabled = true;
++	chg->hw_disable_failed = false;
+ 	return 0;
+ }
+ 
++static void max77705_charger_stop_action(void *data)
++{
++	struct max77705_charger_data *chg = data;
++
++	mutex_lock(&chg->lock);
++	WRITE_ONCE(chg->shutting_down, true);
++	mutex_unlock(&chg->lock);
++}
++
+ static void max77705_charger_disable_action(void *data)
+ {
+ 	struct max77705_charger_data *chg = data;
+ 
+ 	mutex_lock(&chg->lock);
+-	max77705_charger_set_enable_locked(chg, false);
++	WRITE_ONCE(chg->shutting_down, true);
++	max77705_charger_force_disable_locked(chg);
+ 	mutex_unlock(&chg->lock);
+ }
+ 
+@@ -235,14 +315,19 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
+ {
+ 	struct regmap *regmap = chg->regmap;
+ 	unsigned int reg_data, chg_en;
++	int ret;
+ 
+-	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
++	ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
++	if (ret)
++		return ret;
+ 	if (!chg_en) {
+ 		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
+ 		return 0;
+ 	}
+ 
+-	regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
++	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
++	if (ret)
++		return ret;
+ 	reg_data &= MAX77705_CHG_DTLS;
+ 
+ 	switch (reg_data) {
+@@ -261,14 +346,19 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
+ {
+ 	struct regmap *regmap = chg->regmap;
+ 	unsigned int reg_data, chg_en;
++	int ret;
+ 
+-	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
++	ret = regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
++	if (ret)
++		return ret;
+ 	if (!chg_en) {
+ 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return 0;
+ 	}
+ 
+-	regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
++	ret = regmap_read(regmap, MAX77705_CHG_REG_DETAILS_01, &reg_data);
++	if (ret)
++		return ret;
+ 	reg_data &= MAX77705_CHG_DTLS;
+ 
+ 	switch (reg_data) {
+@@ -476,6 +566,8 @@ static int max77705_chg_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 		return max77705_get_float_voltage(chg, &val->intval);
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
++		if (!chg->bat_info)
++			return -ENODATA;
+ 		val->intval = chg->bat_info->voltage_max_design_uv;
+ 		break;
+ 	case POWER_SUPPLY_PROP_MODEL_NAME:
+@@ -498,6 +590,10 @@ static int max77705_set_property(struct power_supply *psy,
+ 	int err;
+ 
+ 	mutex_lock(&chg->lock);
++	if (chg->shutting_down) {
++		mutex_unlock(&chg->lock);
++		return -ESHUTDOWN;
++	}
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		err = max77705_set_cc_current_locked(chg, val->intval);
+@@ -541,7 +637,8 @@ static void max77705_chgin_isr_work(struct work_struct *work)
+ 	struct max77705_charger_data *chg =
+ 		container_of(work, struct max77705_charger_data, chgin_work);
+ 
+-	power_supply_changed(chg->psy_chg);
++	if (!READ_ONCE(chg->shutting_down))
++		power_supply_changed(chg->psy_chg);
+ }
+ 
+ /*
+@@ -563,6 +660,14 @@ static void max77705_thermal_check(struct max77705_charger_data *chg)
+ 	bat_psy = power_supply_get_by_name("max170xx_battery");
+ 
+ 	mutex_lock(&chg->lock);
++	if (chg->shutting_down) {
++		if (chg->chg_enabled || chg->hw_disable_failed)
++			max77705_charger_set_enable_locked(chg, false);
++		mutex_unlock(&chg->lock);
++		if (bat_psy)
++			power_supply_put(bat_psy);
++		return;
++	}
+ 	prev_state = chg->thermal_state;
+ 
+ 	if (!bat_psy) {
+@@ -570,7 +675,8 @@ static void max77705_thermal_check(struct max77705_charger_data *chg)
+ 		    time_after(jiffies, chg->last_temp_jiffies +
+ 			       msecs_to_jiffies(MAX77705_TEMP_STALE_MS))) {
+ 			next_state = MAX77705_THERM_FAULT;
+-			if (chg->chg_enabled || prev_state != next_state) {
++			if (chg->chg_enabled || chg->hw_disable_failed ||
++			    prev_state != next_state) {
+ 				dev_warn_ratelimited(chg->dev,
+ 					"thermal protection: fuel-gauge temperature unavailable, disabling charging\n");
+ 				max77705_charger_set_enable_locked(chg, false);
+@@ -591,7 +697,8 @@ static void max77705_thermal_check(struct max77705_charger_data *chg)
+ 	if (ret < 0 || prop.intval < MAX77705_TEMP_SANITY_MIN_DC ||
+ 	    prop.intval > MAX77705_TEMP_SANITY_MAX_DC) {
+ 		next_state = MAX77705_THERM_FAULT;
+-		if (chg->chg_enabled || prev_state != next_state) {
++		if (chg->chg_enabled || chg->hw_disable_failed ||
++		    prev_state != next_state) {
+ 			dev_warn_ratelimited(chg->dev,
+ 				"thermal protection: invalid battery temperature (ret=%d val=%d), disabling charging\n",
+ 				ret, prop.intval);
+@@ -624,12 +731,13 @@ static void max77705_thermal_check(struct max77705_charger_data *chg)
+ 	}
+ 
+ 	allow_chg = (next_state == MAX77705_THERM_NORMAL);
+-	if (!allow_chg && (chg->chg_enabled || prev_state != next_state)) {
++	if (!allow_chg && (chg->chg_enabled || chg->hw_disable_failed ||
++			   prev_state != next_state)) {
+ 		dev_warn(chg->dev,
+ 			 "thermal protection: disabling charging (temp=%d.%d C, state=%d)\n",
+ 			 temp_dc / 10, abs(temp_dc % 10), next_state);
+ 		max77705_charger_set_enable_locked(chg, false);
+-	} else if (allow_chg && !chg->chg_enabled) {
++	} else if (allow_chg && (!chg->chg_enabled || chg->hw_disable_failed)) {
+ 		dev_info(chg->dev,
+ 			 "thermal protection: safe temperature (%d.%d C), enabling charging\n",
+ 			 temp_dc / 10, abs(temp_dc % 10));
+@@ -753,8 +861,10 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
+ 		goto err;
+ 
+ 	/* Watchdog timer disabled (no userspace WDT kicker; FCHGTIME=10h active) */
+-	regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_00,
+-			   MAX77705_WDTEN_MASK, 0);
++	err = regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_00,
++				 MAX77705_WDTEN_MASK, 0);
++	if (err)
++		goto err;
+ 
+ 	/* VBYPSET=5.0V */
+ 	err = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+@@ -793,16 +903,27 @@ static void max77705_poll_work(struct work_struct *work)
+ 	struct max77705_charger_data *chg =
+ 		container_of(work, struct max77705_charger_data, poll_work.work);
+ 	int online = 0;
++	bool reschedule;
+ 
+ 	max77705_thermal_check(chg);
+ 
++	mutex_lock(&chg->lock);
++	reschedule = !chg->shutting_down;
++	mutex_unlock(&chg->lock);
++	if (!reschedule)
++		return;
++
+ 	if (!max77705_get_online(chg->regmap, &online) &&
+ 	    online != chg->last_online) {
+ 		chg->last_online = online;
+ 		power_supply_changed(chg->psy_chg);
+ 	}
+-	schedule_delayed_work(&chg->poll_work,
+-			      msecs_to_jiffies(MAX77705_POLL_INTERVAL_MS));
++
++	mutex_lock(&chg->lock);
++	if (!chg->shutting_down)
++		schedule_delayed_work(&chg->poll_work,
++				      msecs_to_jiffies(MAX77705_POLL_INTERVAL_MS));
++	mutex_unlock(&chg->lock);
+ }
+ 
+ static int max77705_charger_probe(struct i2c_client *i2c)
+@@ -823,6 +944,8 @@ static int max77705_charger_probe(struct i2c_client *i2c)
+ 	chg->dev = dev;
+ 	chg->thermal_state = MAX77705_THERM_UNKNOWN;
+ 	chg->last_online = -1;
++	/* Assume hardware may be charging until explicitly disabled and verified. */
++	chg->chg_enabled = true;
+ 	mutex_init(&chg->lock);
+ 	i2c_set_clientdata(i2c, chg);
+ 
+@@ -845,6 +968,22 @@ static int max77705_charger_probe(struct i2c_client *i2c)
+ 					     "cannot allocate regmap field\n");
+ 	}
+ 
++	/*
++	 * Register fail-closed disable action before any init/IRQ/work so LIFO
++	 * teardown cancels workers first and runs final disable last while
++	 * regmap/rfields remain valid.
++	 */
++	ret = devm_add_action_or_reset(dev, max77705_charger_disable_action, chg);
++	if (ret)
++		return ret;
++
++	/* First hardware action: ensure CHG_EN is disabled without touching BUCK_MASK. */
++	mutex_lock(&chg->lock);
++	ret = max77705_charger_force_disable_locked(chg);
++	mutex_unlock(&chg->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to fail-safe disable charger\n");
++
+ 	pscfg.fwnode = dev_fwnode(dev);
+ 	pscfg.drv_data = chg;
+ 
+@@ -890,18 +1029,50 @@ static int max77705_charger_probe(struct i2c_client *i2c)
+ 			return ret;
+ 	}
+ 
+-	/* Perform initial fail-safe thermal check before enabling charging */
+-	max77705_thermal_check(chg);
+-
+-	/* Always run 5-second poll loop for thermal protection & CHGIN status */
++	/*
++	 * Register delayed-work autocancel and shutdown barrier BEFORE the first
++	 * thermal check so no fallible step follows charging enable and LIFO
++	 * teardown stops/drains poll_work before max77705_charger_disable_action.
++	 */
+ 	ret = devm_delayed_work_autocancel(dev, &chg->poll_work,
+ 					   max77705_poll_work);
+ 	if (ret)
+ 		return ret;
+-	schedule_delayed_work(&chg->poll_work,
+-			      msecs_to_jiffies(MAX77705_POLL_INTERVAL_MS));
+ 
+-	return devm_add_action_or_reset(dev, max77705_charger_disable_action, chg);
++	ret = devm_add_action_or_reset(dev, max77705_charger_stop_action, chg);
++	if (ret)
++		return ret;
++
++	/* Perform initial fail-safe thermal check before enabling charging */
++	max77705_thermal_check(chg);
++
++	mutex_lock(&chg->lock);
++	if (!chg->shutting_down)
++		schedule_delayed_work(&chg->poll_work,
++				      msecs_to_jiffies(MAX77705_POLL_INTERVAL_MS));
++	mutex_unlock(&chg->lock);
++
++	return 0;
++}
++
++static void max77705_charger_shutdown(struct i2c_client *i2c)
++{
++	struct max77705_charger_data *chg = i2c_get_clientdata(i2c);
++
++	if (!chg)
++		return;
++
++	mutex_lock(&chg->lock);
++	WRITE_ONCE(chg->shutting_down, true);
++	mutex_unlock(&chg->lock);
++
++	cancel_delayed_work_sync(&chg->poll_work);
++	if (chg->wqueue)
++		cancel_work_sync(&chg->chgin_work);
++
++	mutex_lock(&chg->lock);
++	max77705_charger_force_disable_locked(chg);
++	mutex_unlock(&chg->lock);
+ }
+ 
+ static const struct of_device_id max77705_charger_of_match[] = {
+@@ -916,6 +1087,7 @@ static struct i2c_driver max77705_charger_driver = {
+ 		.of_match_table = max77705_charger_of_match,
+ 	},
+ 	.probe = max77705_charger_probe,
++	.shutdown = max77705_charger_shutdown,
+ };
+ module_i2c_driver(max77705_charger_driver);
+ 
+diff --git a/include/linux/power/max77705_charger.h b/include/linux/power/max77705_charger.h
+index 42b1fb84f..5edcecae7 100644
+--- a/include/linux/power/max77705_charger.h
++++ b/include/linux/power/max77705_charger.h
+@@ -224,6 +224,8 @@ struct max77705_charger_data {
+ 	unsigned int			max_chgin_ua;
+ 	enum max77705_thermal_state	thermal_state;
+ 	bool				chg_enabled;
++	bool				hw_disable_failed;
++	bool				shutting_down;
+ 	bool				has_valid_temp;
+ 	int				last_temp_dc;
+ 	unsigned long			last_temp_jiffies;
