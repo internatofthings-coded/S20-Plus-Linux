@@ -1,0 +1,14 @@
+[Unit]
+Description=Naomi Linux USB Composite Gadget (ECM usb0 + ACM ttyGS0)
+After=local-fs.target naomi-firstboot.service
+Before=systemd-networkd.service naomi-ttygs0.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/naomi-usb-gadget.sh start
+ExecStop=/usr/local/sbin/naomi-usb-gadget.sh stop
+RemainAfterExit=yes
+TimeoutStartSec=15
+
+[Install]
+WantedBy=multi-user.target

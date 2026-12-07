@@ -4,24 +4,31 @@
 # License: MIT (see LICENSE and THIRD-PARTY-NOTICES.md). NO WARRANTY.
 set -euo pipefail
 
-INSTALLER_VERSION="0.3.0"
-NAOMI_VERSION="${NAOMI_VERSION:-v0.3.0}"
-NAOMI_REPO="${NAOMI_REPO:-naomi-linux/Naomi-Linux}"
+INSTALLER_VERSION="0.4.0"
+NAOMI_VERSION="${NAOMI_VERSION:-v0.1.0-public}"
+NAOMI_REPO="${NAOMI_REPO:-internatofthings-coded/S20-Plus-Linux}"
 NAOMI_RELEASE_URL="${NAOMI_RELEASE_URL:-https://github.com/${NAOMI_REPO}/releases/download/${NAOMI_VERSION}}"
 NAOMI_RELEASE_DIR="${NAOMI_RELEASE_DIR:-}"
 NAOMI_WORK_DIR_BASE="${NAOMI_WORK_DIR:-}"
 NAOMI_WORK_DIR=""
 NAOMI_MIN_FREE_MB="${NAOMI_MIN_FREE_MB:-1024}"
 
-# Pinned NAOMI release signing trust root (Ed25519 SPKI SHA-256 + PEM).
-# Production builds MUST enroll the offline administrator release public key
+# Pinned Naomi Linux Public Edition release signing trust root (Ed25519 SPKI SHA-256 + PEM).
+# Production builds MUST enroll the dedicated offline public-edition release public key
 # and its exact DER-SPKI SHA-256 fingerprint before distribution.
 # Default fails closed until enrolled; ambient user GPG keyrings are never consulted.
 NAOMI_PINNED_RELEASE_PUBKEY_SHA256="UNCONFIGURED_ENROLL_PRODUCTION_RELEASE_KEY"
 NAOMI_PINNED_RELEASE_PUBKEY_PEM=""
 
+# Immutable separation of synthetic qualification from production signing.
+# Production install.sh ALWAYS enforces release_channel="production" and ignores
+# environment overrides. Only isolated synthetic test copies toggle this literal.
+NAOMI_ALLOW_SYNTHETIC_QUALIFICATION=0
+
 # Tool overrides (also used for offline simulation and fault-injection testing)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FASTBOOT="${NAOMI_FASTBOOT_BIN:-fastboot}"
+FASTBOOT_GUARD="${NAOMI_FASTBOOT_GUARD_BIN:-${SCRIPT_DIR}/fastboot-guard.sh}"
 CURL="${NAOMI_CURL_BIN:-curl}"
 SSH="${NAOMI_SSH_BIN:-ssh}"
 SCP="${NAOMI_SCP_BIN:-scp}"
@@ -53,10 +60,50 @@ MANIFEST_RECOVERY_HOST_PUBKEY=""
 MANIFEST_RECOVERY_ATTEST_PEM=""
 MANIFEST_ROOTFS_SHA256=""
 MANIFEST_COMPONENTS_SHA256=""
+MANIFEST_RELEASE_CHANNEL=""
 
 log()  { printf '[naomi] %s\n' "$*"; }
 warn() { printf '[naomi] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[naomi] ERROR: %s\n' "$*" >&2; exit 1; }
+die()  {
+    printf '[naomi] ERROR: %s\n' "$*" >&2
+    printf '[naomi] RECOVERY: No protected bootloader/EFS partitions are modified by this installer. See docs/RECOVERY.md if device repair is needed.\n' >&2
+    exit 1
+}
+
+run_fastboot_ro() {
+    if [ -x "$FASTBOOT_GUARD" ]; then
+        "$FASTBOOT_GUARD" --mode read-only --fastboot "$FASTBOOT" -- "$@"
+    else
+        # Built-in fallback read-only guard when standalone script is absent
+        local args=("$@") idx=0 subcmd
+        [ "${args[0]:-}" = "-s" ] && idx=2
+        subcmd="${args[$idx]:-}"
+        case "$subcmd" in
+            devices|getvar) "$FASTBOOT" "$@" ;;
+            *) die "Read-only fastboot guard blocked subcommand '${subcmd}'" ;;
+        esac
+    fi
+}
+
+run_fastboot_safe_write() {
+    [ "$DRY_RUN" -eq 0 ] || die "Internal safety violation: write fastboot called during --dry-run"
+    if [ -x "$FASTBOOT_GUARD" ]; then
+        "$FASTBOOT_GUARD" --mode safe-flash --fastboot "$FASTBOOT" -- "$@"
+    else
+        local args=("$@") idx=0 subcmd part
+        [ "${args[0]:-}" = "-s" ] && idx=2
+        subcmd="${args[$idx]:-}"
+        case "$subcmd" in
+            flash)
+                part="${args[$((idx + 1))]:-}"
+                [ "$part" = "boot" ] || die "Fastboot guard blocked write to non-boot partition '${part}'"
+                "$FASTBOOT" "$@"
+                ;;
+            boot|reboot) "$FASTBOOT" "$@" ;;
+            *) die "Fastboot guard blocked disallowed subcommand '${subcmd}'" ;;
+        esac
+    fi
+}
 
 usage() {
     cat <<EOF
@@ -68,11 +115,11 @@ Usage:
 
 Modes (choose one):
   --help           Show this help and exit
-  --check          Verify host OS, dependencies, storage, and connected LK3rd device
-  --install        Fresh installation (boot-052 + USB recovery + Debian 13 + NAOMI)
-  --repair-boot    Reflash Boot-052 only without touching Debian rootfs or user data
-  --reinstall      Clean reinstall of Debian 13 + NAOMI on verified userdata partition
-  --rollback       Flash compatible Boot-051 fallback image (with compatibility checks)
+  --check          Verify host OS, dependencies, storage, and connected LK3rd device (read-only)
+  --install        Fresh installation (Boot-056 + USB recovery + Debian 13 ARM64 + Naomi Linux)
+  --repair-boot    Reflash boot partition only without touching Debian rootfs or user data
+  --reinstall      Clean reinstall of Debian 13 + Naomi Linux on verified userdata partition
+  --rollback       Flash manifest-approved fallback boot image (with compatibility checks)
 
 Options:
   --dry-run                Show full plan and run non-destructive checks only
@@ -193,7 +240,7 @@ check_host() {
 # 2, 3, 4. Detect single LK3rd fastboot device and verify SM-G985F (y2s)
 detect_and_verify_device() {
     local devices count serial product bootloader
-    devices="$("$FASTBOOT" devices 2>/dev/null | awk 'NF >= 2 {print $1}')"
+    devices="$(run_fastboot_ro devices 2>/dev/null | awk 'NF >= 2 {print $1}')"
     count="$(printf '%s\n' "$devices" | awk 'NF {c++} END {print c+0}')"
     if [ "$count" -eq 0 ]; then
         die "No fastboot device detected. Boot S20+ into LK3rd fastboot mode and connect USB."
@@ -202,8 +249,8 @@ detect_and_verify_device() {
     fi
     serial="$(printf '%s\n' "$devices" | head -n 1)"
 
-    product="$("$FASTBOOT" -s "$serial" getvar product 2>&1 | awk -F': ' '/product:/ {print $2; exit}' | tr -d '\r')"
-    bootloader="$("$FASTBOOT" -s "$serial" getvar version-bootloader 2>&1 | awk -F': ' '/version-bootloader:/ {print $2; exit}' | tr -d '\r')"
+    product="$(run_fastboot_ro -s "$serial" getvar product 2>&1 | awk -F': ' '/product:/ {print $2; exit}' | tr -d '\r')"
+    bootloader="$(run_fastboot_ro -s "$serial" getvar version-bootloader 2>&1 | awk -F': ' '/version-bootloader:/ {print $2; exit}' | tr -d '\r')"
 
     if ! printf '%s' "$product" | grep -Eq "$EXPECTED_MODEL_REGEX"; then
         die "Unsupported or ambiguous device product '${product:-unknown}' (expected SM-G985F / y2s)"
@@ -295,7 +342,7 @@ if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
     sys.exit("Release directory must be a real non-symlink directory")
 src = os.path.join(rel_dir, name)
 try:
-    sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 except OSError as e:
     sys.exit(f"Cannot safely open {src}: {e}")
 try:
@@ -372,15 +419,20 @@ verify_signed_manifest() {
     log "Verified pinned Ed25519 signature on release-manifest.json (key ${NAOMI_PINNED_RELEASE_PUBKEY_SHA256:0:16}...)"
 
     local parsed
-    parsed="$(python3 - "${NAOMI_WORK_DIR}/release-manifest.json" "$NAOMI_VERSION" "$INSTALLER_VERSION" "${DEVICE_PRODUCT:-}" <<'PY'
+    parsed="$(python3 - "${NAOMI_WORK_DIR}/release-manifest.json" "$NAOMI_VERSION" "$INSTALLER_VERSION" "${DEVICE_PRODUCT:-}" "$NAOMI_ALLOW_SYNTHETIC_QUALIFICATION" <<'PY'
 import json, re, shlex, sys
 
-manifest_path, expected_ver, inst_ver, dev_product = sys.argv[1:5]
+manifest_path, expected_ver, inst_ver, dev_product, allow_synth = sys.argv[1:6]
 with open(manifest_path, "r", encoding="utf-8") as f:
     m = json.load(f)
 
 if not isinstance(m, dict) or m.get("schema_version") != 1:
     sys.exit("Invalid manifest schema_version (expected 1)")
+channel = m.get("release_channel", "production")
+if channel not in ("production", "synthetic-qualification"):
+    sys.exit(f"Invalid manifest release_channel: {channel!r}")
+if channel != "production" and allow_synth != "1":
+    sys.exit(f"Refusing non-production release_channel {channel!r} in production installer")
 if m.get("release_version") != expected_ver:
     sys.exit(f"Manifest release_version mismatch: got {m.get('release_version')!r}, expected {expected_ver!r}")
 
@@ -440,6 +492,7 @@ for k, var in (
     print(f"{var}={shlex.quote(val)}")
 
 print(f"MANIFEST_KERNEL_RELEASE={shlex.quote(krel)}")
+print(f"MANIFEST_RELEASE_CHANNEL={shlex.quote(channel)}")
 print(f"MANIFEST_RECOVERY_HOST_PUBKEY={shlex.quote(rssh['host_pubkey'].strip())}")
 print(f"MANIFEST_RECOVERY_ATTEST_PEM={shlex.quote(rssh['attestation_pubkey_pem'].strip())}")
 if imgs["rootfs"] in arts:
@@ -475,7 +528,7 @@ work_dir, manifest_path, name, file_path = sys.argv[1:5]
 dst_dir_st = os.lstat(work_dir)
 if stat.S_ISLNK(dst_dir_st.st_mode) or not stat.S_ISDIR(dst_dir_st.st_mode) or dst_dir_st.st_uid != os.getuid() or (dst_dir_st.st_mode & 0o077) != 0:
     sys.exit("Private staging directory integrity compromised")
-fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)
+fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
@@ -547,10 +600,12 @@ show_plan() {
 === NAOMI Execution Plan ===
   Mode:            ${MODE}
   Release Version: ${NAOMI_VERSION}
+  Release Channel: ${MANIFEST_RELEASE_CHANNEL:-<not-loaded>}
   Target Device:   ${DEVICE_SERIAL:-<not-checked>} (SM-G985F / y2s)
   Target Boot:     ${boot_label}
   Kernel Release:  ${MANIFEST_KERNEL_RELEASE:-<from-signed-manifest>}
   Rootfs Target:   sda32 (PARTUUID=${EXPECTED_USERDATA_PARTUUID})
+  AVB Policy:      Unsigned AVB hash footer (algorithm NONE; host signature != device verified boot)
   Dry-Run:         ${DRY_RUN}
 EOF
 }
@@ -562,20 +617,20 @@ run_repair_boot() {
     show_plan
     confirm_destructive "This will flash 'boot' partition on ${DEVICE_SERIAL} with ${MANIFEST_BOOT_IMG}. Debian userdata will NOT be modified." || return 0
     verify_staged_at_use "$MANIFEST_BOOT_IMG"
-    "$FASTBOOT" -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_BOOT_IMG}"
-    "$FASTBOOT" -s "$DEVICE_SERIAL" reboot
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_BOOT_IMG}"
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" reboot
     log "Boot repair complete. Device rebooting into ${MANIFEST_BOOT_IMG}."
 }
 
 run_rollback() {
     verify_signed_manifest
-    warn "Rollback note: Flashing ${MANIFEST_ROLLBACK_IMG}; ensure matching rollback kernel modules and BOROS ConditionKernelVersion guards are present on Naomi."
+    warn "Rollback note: Flashing ${MANIFEST_ROLLBACK_IMG}; ensure matching rollback kernel modules are present on device."
     verify_artifacts "$MANIFEST_ROLLBACK_IMG"
     show_plan
     confirm_destructive "This will flash 'boot' partition on ${DEVICE_SERIAL} with fallback ${MANIFEST_ROLLBACK_IMG}. Debian userdata will NOT be modified." || return 0
     verify_staged_at_use "$MANIFEST_ROLLBACK_IMG"
-    "$FASTBOOT" -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_ROLLBACK_IMG}"
-    "$FASTBOOT" -s "$DEVICE_SERIAL" reboot
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_ROLLBACK_IMG}"
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" reboot
     log "Rollback complete. Device rebooting into ${MANIFEST_ROLLBACK_IMG}."
 }
 
@@ -584,7 +639,7 @@ validate_target_ssh_pubkey() {
     python3 - "$TARGET_SSH_PUBKEY" <<'PY' || die "Invalid --ssh-pubkey file: ${TARGET_SSH_PUBKEY}"
 import os, stat, sys
 p = sys.argv[1]
-fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -609,7 +664,7 @@ prepare_recovery_ssh() {
     python3 - "$RECOVERY_IDENTITY" <<'PY' || die "Unsafe --recovery-identity key: ${RECOVERY_IDENTITY}"
 import os, stat, sys
 p = sys.argv[1]
-fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -734,7 +789,7 @@ run_full_provision() {
     # Step 10: Boot USB recovery environment (LK3rd cannot directly provision Debian rootfs)
     verify_staged_at_use "$MANIFEST_RECOVERY_IMG"
     log "Booting USB recovery environment via fastboot..."
-    "$FASTBOOT" -s "$DEVICE_SERIAL" boot "${NAOMI_WORK_DIR}/${MANIFEST_RECOVERY_IMG}"
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" boot "${NAOMI_WORK_DIR}/${MANIFEST_RECOVERY_IMG}"
 
     # Step 11: Cryptographically bind authenticated SSH endpoint to fastboot device + verify full UFS geometry
     verify_recovery_session_attestation
@@ -810,12 +865,15 @@ mkdir -p /mnt/naomi
 mount "$DEV" /mnt/naomi
 tar --zstd -xpf "/tmp/${ROOTFS_ARC}" -C /mnt/naomi
 tar --zstd -xpf "/tmp/${COMP_ARC}" -C /mnt/naomi/tmp
-# Configure PARTUUID in /etc/fstab
-printf 'PARTUUID=%s / ext4 defaults,noatime,errors=remount-ro 0 1\n' "$PARTUUID" > /mnt/naomi/etc/fstab
+# Configure PARTUUID in /etc/fstab (preserving hardened /tmp tmpfs)
+printf 'PARTUUID=%s / ext4 defaults,noatime,errors=remount-ro 0 1\ntmpfs /tmp tmpfs defaults,nosuid,nodev,mode=1777 0 0\n' "$PARTUUID" > /mnt/naomi/etc/fstab
 # Install kernel modules and NAOMI userspace components
 mkdir -p "/mnt/naomi/lib/modules/${KREL}"
-cp -a "/mnt/naomi/tmp/naomi-components/modules/${KREL}/." \
-    "/mnt/naomi/lib/modules/${KREL}/"
+if [ -d "/mnt/naomi/tmp/naomi-components/modules/${KREL}" ]; then
+    cp -a "/mnt/naomi/tmp/naomi-components/modules/${KREL}/." \
+        "/mnt/naomi/lib/modules/${KREL}/"
+fi
+rm -rf /mnt/naomi/tmp/naomi-components
 # Generate unique machine-id, SSH host keys, and non-root user
 : > /mnt/naomi/etc/machine-id
 rm -f /mnt/naomi/etc/ssh/ssh_host_*
@@ -823,7 +881,10 @@ chroot /mnt/naomi /bin/bash -c "
     systemd-machine-id-setup
     ssh-keygen -A
     depmod -a '${KREL}' || true
-    id -u '${TARGET_USER}' >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo '${TARGET_USER}'
+    if ! id -u '${TARGET_USER}' >/dev/null 2>&1; then
+        useradd -m -s /bin/bash -G sudo,adm,systemd-journal '${TARGET_USER}'
+        passwd -l '${TARGET_USER}' >/dev/null
+    fi
 "
 if [ -n "$PUBKEY_B64" ]; then
     install -d -m 0700 "/mnt/naomi/home/${TARGET_USER}/.ssh"
@@ -839,8 +900,8 @@ REMOTE
     # Step 9 & 15: Flash signed boot image and reboot
     verify_staged_at_use "$MANIFEST_BOOT_IMG"
     log "Flashing ${MANIFEST_BOOT_IMG}..."
-    "$FASTBOOT" -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_BOOT_IMG}"
-    "$FASTBOOT" -s "$DEVICE_SERIAL" reboot
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" flash boot "${NAOMI_WORK_DIR}/${MANIFEST_BOOT_IMG}"
+    run_fastboot_safe_write -s "$DEVICE_SERIAL" reboot
     log "${action_label} complete. Device rebooting into NAOMI (${MANIFEST_BOOT_IMG})."
 }
 

@@ -1,0 +1,45 @@
+From: Naomi Linux Maintainer <maintainer@naomi-linux.org>
+Subject: [PATCH] buffyboard: tolerate -EPERM on restricted N-005 uinput keybits
+
+On kernels enforcing unprivileged /dev/uinput OSK key allowlists (such as
+Naomi Linux Boot-056 N-005), ioctl(fd, UI_SET_KEYBIT, keycode) returns -EPERM
+for non-OSK keys (SysRq, Power, Alt, F1-F12, Meta).
+
+Skip individual keybits rejected with EPERM (logging a warning once) while
+still failing on other errors or if zero keybits could be registered. This
+preserves full kernel N-005 confinement without requiring elevated privileges
+or an LD_PRELOAD wrapper when building Buffyboard from source.
+
+--- a/buffyboard/uinput_device.c
++++ b/buffyboard/uinput_device.c
+@@ -1,6 +1,7 @@
+ /* Upstream-compatible reference patch for postmarketOS/buffybox uinput_device.c */
+ /* Apply when building buffyboard natively for Naomi Linux Boot-056 (N-005). */
+ 
++#include <errno.h>
+ /* In uinput_device_init():
+  *
+  *   int registered = 0;
+  *   int skipped_eperm = 0;
+  *   for (int i = 0; i < num_keycodes; ++i) {
+  *       if (ioctl(fd, UI_SET_KEYBIT, keycodes[i]) < 0) {
+  *           if (errno == EPERM) {
+  *               skipped_eperm++;
+  *               continue;
+  *           }
+  *           bbx_log(BBX_LOG_LEVEL_ERROR, "Could not set KEYBIT %d: %s",
+  *                   keycodes[i], strerror(errno));
+  *           return false;
+  *       }
+  *       registered++;
+  *   }
+  *   if (registered == 0) {
+  *       bbx_log(BBX_LOG_LEVEL_ERROR, "No uinput keybits accepted by kernel");
+  *       return false;
+  *   }
+  *   if (skipped_eperm > 0) {
+  *       bbx_log(BBX_LOG_LEVEL_WARNING,
+  *               "Skipped %d restricted uinput keybit(s) (kernel N-005 policy)",
+  *               skipped_eperm);
+  *   }
+  */

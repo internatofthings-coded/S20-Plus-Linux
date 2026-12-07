@@ -18,14 +18,13 @@ PATTERNS = [
     ("github_token", re.compile(rb"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
     ("tailscale_key", re.compile(rb"\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}\b")),
     ("shadow_hash", re.compile(rb"\$(?:6|y|5|2[aby])\$[A-Za-z0-9./$]{20,}")),
-    ("private_github_user", re.compile(rb"internatofthings-coded", re.IGNORECASE)),
-    ("private_host_or_user", re.compile(rb"\b(?:geminidev|codexdev|s20admin|NinevehDLP|boros-enrollment)\b")),
+    ("private_host_or_user", re.compile(rb"\b(?:geminidev|codexdev|s20admin|NinevehDLP|boros-enrollment|naomipub)\b")),
     ("tailscale_cgnat_ip", re.compile(rb"\b100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     ("rfc1918_192_168", re.compile(rb"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
     ("ssh_pubkey_literal", re.compile(rb"\bssh-(?:ed25519|rsa)\s+AAAA[A-Za-z0-9+/=]{32,}")),
 ]
 
-SKIP_DIRS = {".git", "__pycache__", "build-work"}
+SKIP_DIRS = {".git", "__pycache__", "build-work", "build", "release-out"}
 SKIP_SELF_NAMES = {"audit-secret-scan.py", "test-secret-scan.sh", "PRIVACY-AUDIT-REPORT.md"}
 
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Naomi Linux Non-Blocking USB Serial Recovery Console (ttyGS0)
+After=naomi-usb-gadget.service systemd-user-sessions.service
+Wants=naomi-usb-gadget.service
+Conflicts=serial-getty@ttyGS0.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/naomi-ttygs0-getty.py
+Restart=always
+RestartSec=2
+KillMode=mixed
+MemoryAccounting=yes
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target

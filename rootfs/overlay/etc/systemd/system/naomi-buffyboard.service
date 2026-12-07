@@ -1,0 +1,38 @@
+[Unit]
+Description=Naomi Linux On-Screen Keyboard (Buffyboard, N-005 Confined)
+ConditionPathExists=/usr/bin/buffyboard
+ConditionPathExists=/dev/fb0
+After=systemd-udev-settle.service naomi-display.service getty@tty1.service
+Wants=naomi-display.service
+
+[Service]
+Type=simple
+User=buffyboard
+Group=buffyboard
+SupplementaryGroups=video
+Environment=LD_PRELOAD=/usr/local/lib/naomi/libnaomi_uinput_filter.so
+ExecStart=/usr/bin/buffyboard
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+DeviceAllow=/dev/fb0 rw
+DeviceAllow=/dev/input/boros-touch rw
+DeviceAllow=char-input rw
+MemoryAccounting=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
+Alias=boros-buffyboard.service
