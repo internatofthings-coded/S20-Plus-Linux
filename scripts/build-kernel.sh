@@ -12,8 +12,21 @@ JOBS="${NAOMI_JOBS:-$(nproc)}"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 
 mkdir -p "$OUT_DIR"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/naomi-kernel-build.XXXXXXXXXX")"
+WORK_BASE="${NAOMI_WORK_BASE:-$OUT_DIR}"
+WORK="$(mktemp -d "${WORK_BASE}/.naomi-kernel-build.XXXXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+
+apply_patch() {
+    local target_dir="$1" patch_file="$2"
+    if command -v git >/dev/null 2>&1; then
+        git -C "$target_dir" apply --whitespace=nowarn "$patch_file"
+    elif command -v patch >/dev/null 2>&1; then
+        patch -d "$target_dir" -p1 -s < "$patch_file"
+    else
+        echo "ERROR: Neither git nor patch is available to apply $patch_file" >&2
+        exit 1
+    fi
+}
 
 echo "[kernel] Extracting $LINUX_TARBALL..."
 tar -xf "$LINUX_TARBALL" -C "$WORK"
@@ -23,7 +36,7 @@ mkdir -p "$OBJ_DIR"
 
 echo "[kernel] Applying $(ls -1 "$REPO_ROOT/kernel/patches"/*.patch | wc -l) Naomi Linux patches..."
 for p in "$REPO_ROOT/kernel/patches"/*.patch; do
-    patch -d "$SRC_DIR" -p1 -s < "$p"
+    apply_patch "$SRC_DIR" "$p"
 done
 
 cp -f "$REPO_ROOT/kernel/config/exynos990-y2s_defconfig" "$OBJ_DIR/.config"

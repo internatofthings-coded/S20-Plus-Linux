@@ -12,17 +12,24 @@ DTB_PATH="${NAOMI_DTB_PATH:?Set NAOMI_DTB_PATH}"
 DEBIAN_POOL="${NAOMI_DEBIAN_POOL:?Set NAOMI_DEBIAN_POOL}"
 UNILOADER_SRC="${NAOMI_UNILOADER_SRC:?Set NAOMI_UNILOADER_SRC to clean SoMainline/uniLoader source directory}"
 OUT_DIR="${NAOMI_BOOT_OUT:-$REPO_ROOT/build/boot}"
+BOOT_FILENAME="${NAOMI_BOOT_FILENAME:-naomi-linux-sm-g985f-boot.img}"
+INITRAMFS_OVERRIDE="${NAOMI_INITRAMFS_OVERRIDE:-}"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 
 mkdir -p "$OUT_DIR"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/naomi-bootimg.XXXXXXXXXX")"
+WORK="$(mktemp -d "${OUT_DIR}/.naomi-bootimg.XXXXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "[bootimg] [1/4] Building clean public ARM64 initramfs from verified Debian 13 .deb pool..."
-python3 "$REPO_ROOT/device/sm-g985f/initramfs/build-initramfs.py" \
-    --debian-pool "$DEBIAN_POOL" \
-    --init-script "$REPO_ROOT/device/sm-g985f/initramfs/init" \
-    --output "$OUT_DIR/naomi-linux-initramfs.cpio"
+if [ -n "$INITRAMFS_OVERRIDE" ] && [ -f "$INITRAMFS_OVERRIDE" ]; then
+    echo "[bootimg] [1/4] Using supplied clean ARM64 initramfs: $INITRAMFS_OVERRIDE"
+    cp -f "$INITRAMFS_OVERRIDE" "$OUT_DIR/naomi-linux-initramfs.cpio"
+else
+    echo "[bootimg] [1/4] Building clean public ARM64 initramfs from verified Debian 13 .deb pool..."
+    python3 "$REPO_ROOT/device/sm-g985f/initramfs/build-initramfs.py" \
+        --debian-pool "$DEBIAN_POOL" \
+        --init-script "$REPO_ROOT/device/sm-g985f/initramfs/init" \
+        --output "$OUT_DIR/naomi-linux-initramfs.cpio"
+fi
 
 echo "[bootimg] [2/4] Preparing clean uniLoader build tree with y2s board support..."
 LOADER_WORK="$WORK/uniLoader"
@@ -30,7 +37,11 @@ mkdir -p "$LOADER_WORK"
 # Copy tracked source files cleanly (never copying dirty build logs or binaries)
 if [ -d "$UNILOADER_SRC/.git" ]; then
     git -c safe.directory='*' -C "$UNILOADER_SRC" archive HEAD | tar -x -C "$LOADER_WORK"
-    patch -d "$LOADER_WORK" -p1 -s < "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch"
+    if command -v git >/dev/null 2>&1; then
+        git -C "$LOADER_WORK" apply --whitespace=nowarn "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch"
+    else
+        patch -d "$LOADER_WORK" -p1 -s < "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch"
+    fi
 else
     cp -a "$UNILOADER_SRC/." "$LOADER_WORK/"
 fi
@@ -55,7 +66,7 @@ make -C "$LOADER_WORK" \
 cp -f "$LOADER_WORK/uniLoader" "$OUT_DIR/uniLoader-y2s"
 
 echo "[bootimg] [4/4] Packing Android boot v2 image + AVB SHA-256 hash footer (59768832 bytes)..."
-OUT_BOOT="$OUT_DIR/naomi-linux-sm-g985f-boot.img"
+OUT_BOOT="$OUT_DIR/$BOOT_FILENAME"
 mkbootimg \
     --header_version 2 \
     --os_version 17.0.0 \

@@ -6,6 +6,7 @@ Zero proprietary blobs, zero personal keys, zero host root privileges required.
 from __future__ import annotations
 
 import argparse
+import gzip
 import io
 import lzma
 import os
@@ -91,6 +92,8 @@ def populate_tree(pool: Path, out_dir: Path, init_script: Path, extra_pkgs: list
                 elif name.startswith("sbin/"):
                     name = "usr/" + name
 
+                if "/gconv/" in name or "/audit/" in name or name.endswith((".a", ".o")):
+                    continue
                 keep = False
                 if name.startswith("usr/lib/aarch64-linux-gnu/") or name.startswith("usr/lib/ld-linux"):
                     keep = True
@@ -135,16 +138,15 @@ def build_cpio(stage_dir: Path, out_cpio: Path) -> None:
     )
     filelist = "\n".join(files) + "\n"
     out_cpio.parent.mkdir(parents=True, exist_ok=True)
-    with out_cpio.open("wb") as fh:
-        proc = subprocess.run(
-            ["cpio", "-o", "-H", "newc", "--owner", "0:0", "--reproducible"],
-            cwd=str(stage_dir),
-            input=filelist.encode(),
-            stdout=fh,
-            stderr=subprocess.PIPE,
-            check=True,
-        )
-    _ = proc
+    proc = subprocess.run(
+        ["cpio", "-o", "-H", "newc", "--owner", "0:0", "--reproducible"],
+        cwd=str(stage_dir),
+        input=filelist.encode(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    out_cpio.write_bytes(gzip.compress(proc.stdout, compresslevel=9, mtime=0))
 
 
 def main() -> int:
@@ -162,16 +164,36 @@ def main() -> int:
         populate_tree(args.debian_pool, stage, args.init_script, extra_pkgs=extra)
 
         if args.for_qemu_builder:
-            # Compile tiny ARM64 poweroff binary calling sync() + reboot(LINUX_REBOOT_CMD_POWER_OFF)
-            src = Path(tmp) / "poweroff.c"
+            # Compile freestanding ARM64 poweroff binary (no cross-libc sysroot required):
+            # calls AArch64 syscalls sync(81), reboot(142, MAGIC1, MAGIC2, POWER_OFF, 0), exit(93).
+            src = Path(tmp) / "poweroff.S"
             src.write_text(
-                "#include <sys/reboot.h>\n"
-                "#include <unistd.h>\n"
-                "int main(void) { sync(); reboot(RB_POWER_OFF); return 0; }\n",
+                ".global _start\n"
+                ".text\n"
+                "_start:\n"
+                "    mov x8, #81\n"            # __NR_sync
+                "    svc #0\n"
+                "    ldr x0, =0xfee1dead\n"    # LINUX_REBOOT_MAGIC1
+                "    ldr x1, =0x28121969\n"    # LINUX_REBOOT_MAGIC2
+                "    ldr x2, =0x4321fedc\n"    # LINUX_REBOOT_CMD_POWER_OFF
+                "    mov x3, #0\n"
+                "    mov x8, #142\n"           # __NR_reboot
+                "    svc #0\n"
+                "    mov x0, #0\n"
+                "    mov x8, #93\n"            # __NR_exit
+                "    svc #0\n",
                 encoding="utf-8",
             )
             subprocess.run(
-                ["aarch64-linux-gnu-gcc", "-Os", "-o", str(stage / "usr" / "sbin" / "poweroff"), str(src)],
+                [
+                    "aarch64-linux-gnu-gcc",
+                    "-nostdlib",
+                    "-static",
+                    "-Wl,-e,_start",
+                    "-o",
+                    str(stage / "usr" / "sbin" / "poweroff"),
+                    str(src),
+                ],
                 check=True,
             )
 
