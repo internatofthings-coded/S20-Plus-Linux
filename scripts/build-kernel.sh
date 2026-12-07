@@ -82,15 +82,21 @@ rm -f "$MOD_ROOT/build" "$MOD_ROOT/source"
 depmod -b "$MOD_STAGE" -e -F "$OBJ_DIR/System.map" "$KREL"
 
 echo "[kernel] Verifying Boot-056 hardening symbols in compiled Image & System.map..."
-grep -q 'brcmf_s2mpu_init_dev' "$OBJ_DIR/System.map" || {
-    echo "ERROR: Boot-056 brcmf_s2mpu_init_dev missing from System.map" >&2
+for sym in brcmf_s2mpu_init_dev acpm_probe max77705_charger_force_disable_locked; do
+    grep -q "$sym" "$OBJ_DIR/System.map" || {
+        echo "ERROR: Boot-056 symbol '$sym' missing from System.map" >&2
+        exit 1
+    }
+done
+grep -a -F -q 'S2MPU preallocated' "$OBJ_DIR/arch/arm64/boot/Image" || {
+    echo "ERROR: Boot-056 'S2MPU preallocated' string missing from Image" >&2
     exit 1
 }
-strings "$OBJ_DIR/arch/arm64/boot/Image" | grep -q 'S2MPU preallocated' || {
-    echo "ERROR: Boot-056 S2MPU preallocated string missing from Image" >&2
+grep -a -F -q 'TER16x32' "$OBJ_DIR/arch/arm64/boot/Image" || {
+    echo "ERROR: Console font 'TER16x32' missing from Image" >&2
     exit 1
 }
-if strings "$OBJ_DIR/arch/arm64/boot/Image" | grep -qE 'ucdl_dma=|utrdl_dma=|prdt0_addr=|B050 OCS diag'; then
+if grep -a -E -q 'ucdl_dma=|utrdl_dma=|prdt0_addr=|B050 OCS diag' "$OBJ_DIR/arch/arm64/boot/Image"; then
     echo "ERROR: N-006 leaked UFS address strings detected in Image" >&2
     exit 1
 fi
