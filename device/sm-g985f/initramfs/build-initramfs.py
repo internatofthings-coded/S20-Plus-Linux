@@ -99,7 +99,7 @@ def populate_tree(pool: Path, out_dir: Path, init_script: Path, extra_pkgs: list
                     keep = True
                 elif name.startswith(("usr/bin/", "usr/sbin/")) and Path(name).name in BIN_KEEP:
                     keep = True
-                elif extra_pkgs and name.startswith(("usr/bin/", "usr/sbin/")) and Path(name).name in {"tar", "grep", "sed"}:
+                elif extra_pkgs and name.startswith(("usr/bin/", "usr/sbin/")) and Path(name).name in {"tar", "grep", "sed", "gzip", "gunzip"}:
                     keep = True
 
                 if not keep:
@@ -160,7 +160,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="naomi-initramfs.") as tmp:
         stage = Path(tmp) / "root"
         stage.mkdir()
-        extra = ["tar", "grep", "sed"] if args.for_qemu_builder else None
+        extra = ["tar", "grep", "sed", "gzip"] if args.for_qemu_builder else None
         populate_tree(args.debian_pool, stage, args.init_script, extra_pkgs=extra)
 
         if args.for_qemu_builder:
