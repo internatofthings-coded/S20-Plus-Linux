@@ -19,7 +19,7 @@ trap 'rm -rf "$WORK"' EXIT
 apply_patch() {
     local target_dir="$1" patch_file="$2"
     if command -v git >/dev/null 2>&1; then
-        git -C "$target_dir" apply --whitespace=nowarn "$patch_file"
+        (cd "$target_dir" && GIT_DIR=/dev/null git apply --whitespace=nowarn "$patch_file")
     elif command -v patch >/dev/null 2>&1; then
         patch -d "$target_dir" -p1 -s < "$patch_file"
     else
@@ -38,6 +38,22 @@ echo "[kernel] Applying $(ls -1 "$REPO_ROOT/kernel/patches"/*.patch | wc -l) Nao
 for p in "$REPO_ROOT/kernel/patches"/*.patch; do
     apply_patch "$SRC_DIR" "$p"
 done
+
+# Fail closed if patches did not physically land in SRC_DIR
+for marker in \
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/s2mpu.c:BRCMF_S2MPU_TARGET_SLABS" \
+    "drivers/firmware/samsung/exynos-acpm.c:acpm_validate_chan_meta" \
+    "drivers/power/supply/max77705_charger.c:max77705_charger_force_disable_locked" \
+    "drivers/input/misc/uinput.c:uinput_unprivileged_key_allowed" \
+    "drivers/ufs/core/ufshcd.c:UFS OCS diag"; do
+    rel="${marker%%:*}"
+    pat="${marker#*:}"
+    grep -q "$pat" "$SRC_DIR/$rel" || {
+        echo "ERROR: Expected Boot-056 patch marker '$pat' missing in $SRC_DIR/$rel" >&2
+        exit 1
+    }
+done
+echo "[kernel] Verified all Boot-056 N-001..N-006 source markers applied cleanly."
 
 cp -f "$REPO_ROOT/kernel/config/exynos990-y2s_defconfig" "$OBJ_DIR/.config"
 make -C "$SRC_DIR" O="$OBJ_DIR" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
@@ -64,6 +80,20 @@ make -C "$SRC_DIR" O="$OBJ_DIR" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" INSTAL
 cp -f "$OLED_WORK/boros_oled.ko" "$MOD_ROOT/extra/boros_oled.ko"
 rm -f "$MOD_ROOT/build" "$MOD_ROOT/source"
 depmod -b "$MOD_STAGE" -e -F "$OBJ_DIR/System.map" "$KREL"
+
+echo "[kernel] Verifying Boot-056 hardening symbols in compiled Image & System.map..."
+grep -q 'brcmf_s2mpu_init_dev' "$OBJ_DIR/System.map" || {
+    echo "ERROR: Boot-056 brcmf_s2mpu_init_dev missing from System.map" >&2
+    exit 1
+}
+strings "$OBJ_DIR/arch/arm64/boot/Image" | grep -q 'S2MPU preallocated' || {
+    echo "ERROR: Boot-056 S2MPU preallocated string missing from Image" >&2
+    exit 1
+}
+if strings "$OBJ_DIR/arch/arm64/boot/Image" | grep -qE 'ucdl_dma=|utrdl_dma=|prdt0_addr=|B050 OCS diag'; then
+    echo "ERROR: N-006 leaked UFS address strings detected in Image" >&2
+    exit 1
+fi
 
 tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/naomi-linux-modules-${KREL}.tar.gz" -C "$MOD_ROOT" .
 cp -f "$OBJ_DIR/arch/arm64/boot/Image" "$OUT_DIR/Image"

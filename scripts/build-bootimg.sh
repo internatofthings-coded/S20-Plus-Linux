@@ -38,10 +38,14 @@ mkdir -p "$LOADER_WORK"
 if [ -d "$UNILOADER_SRC/.git" ]; then
     git -c safe.directory='*' -C "$UNILOADER_SRC" archive HEAD | tar -x -C "$LOADER_WORK"
     if command -v git >/dev/null 2>&1; then
-        git -C "$LOADER_WORK" apply --whitespace=nowarn "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch"
+        (cd "$LOADER_WORK" && GIT_DIR=/dev/null git apply --whitespace=nowarn "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch")
     else
         patch -d "$LOADER_WORK" -p1 -s < "$REPO_ROOT/device/sm-g985f/uniloader/0001-y2s-exynos990-reloc-and-board.patch"
     fi
+    grep -q 'CONFIG_SAMSUNG_Y2S' "$LOADER_WORK/board/Makefile" || {
+        echo "ERROR: uniLoader y2s board patch did not apply cleanly" >&2
+        exit 1
+    }
 else
     cp -a "$UNILOADER_SRC/." "$LOADER_WORK/"
 fi
