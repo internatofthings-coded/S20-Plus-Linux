@@ -1,0 +1,15 @@
+# Naomi Linux Public Edition — Milestones
+
+Distinguishes **Static Verification**, **Offline Qualification**, **QEMU Qualification**, and **Physical Hardware Qualification**.
+
+| Milestone | Scope | Status | Verification Tier | Evidence |
+|---|---|---|---|---|
+| **M0 — Phase A Baseline Recovery** | Workspace audit, secret scan, 22-patch Boot-056 audit, clean local Git baseline | **COMPLETE** | Static / Offline | Commit `74c6ff5`; `test-static-config.sh` PASS; `audit-secret-scan.py` 0 findings; `test-installer-offline.py` 37/37 PASS; `naomi-telemetry.py` 5/5 PASS; `naomi-powerkeyd.py` 18/18 PASS; `dtc` DTB build PASS |
+| **M1 — Independent Kernel & Boot Build** | Verified Linux 6.12.119 LTS + 22 patches + large console fonts + `boros_oled.ko` + `uniLoader` + clean initramfs + Android boot v2 | **IN PROGRESS** | Static / Offline | Downloading verified upstream sources (`kernel.org`, `SoMainline/uniLoader`) |
+| **M2 — Phase B Security Remediation** | Boot-056 verification, M5 installer hardening (88+ tests, 20+ offline qual checks, read-only fastboot guard, synthetic/prod signing split), non-blocking `ttyGS0` + USB gadget, Buffyboard N-005 compatibility | **PENDING** | Offline / Synthetic | Reference dir empty; implementing clean public equivalents + reconciling with any admin-supplied references |
+| **M3 — Phase C Clean Debian 13 Rootfs** | Fresh unprivileged ARM64 Debian 13 (`trixie`) rootfs from official signed Debian repos, `nftables` enabled by default, interactive first-boot onboarding, zero secrets/personal data | **PENDING** | Offline / QEMU | Pending fresh build + `test-rootfs-offline.sh` + `test-firstboot-qemu.sh` |
+| **M4 — Phase D Public Usability** | Readable 1440×3200 portrait console fonts (`ter-v32n`/configurable), OSK/terminal layout handling, adaptive Naomi MOTD (width/monochrome/SSH aware) | **PENDING** | Offline / QEMU | Pending implementation and multi-width/monochrome tests |
+| **M5 — Phase E Complete Distributable Release** | Boot image, recovery boot image, rootfs `.tar.zst`, modules `.tar.gz`, components archive, hardened installer, GPL source tarball, SHA256SUMS, SBOM, SLSA provenance, synthetic test manifest | **PENDING** | Offline / QEMU | Pending full pipeline execution |
+| **M6 — Phase F Qualification & Audit** | Full static, offline, and QEMU qualification report; negative-path/tampering tests; firewall & first-boot verification; clean Git history & secret scan | **PENDING** | Static / Offline / QEMU | Pending consolidated `docs/QUALIFICATION-REPORT.md` & `docs/SECURITY-AUDIT-REPORT.md` |
+| **M7 — Phase G GitHub Publication Readiness** | Updated README, INSTALL, RECOVERY, BUILD, HARDWARE-COMPATIBILITY, KNOWN-LIMITATIONS, SECURITY, CHANGELOG, CI workflows | **PENDING** | Static | Local commits ready; push/release gated on human approval |
+| **M8 — Physical Hardware Qualification & Stable Release** | Production Ed25519 key enrollment, physical SM-G985F flashing/boot/Wi-Fi/touch/OSK/USB/battery verification, GitHub push & release publication | **BLOCKED (Human Gate)** | Physical Hardware | Requires human admin keys, physical device, and explicit publication approval |

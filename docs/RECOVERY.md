@@ -5,16 +5,30 @@
 If the kernel/boot image fails to boot after an update, boot the phone into **LK3rd fastboot mode** and reflash only the `boot` partition:
 
 ```bash
-bash installer/install.sh --repair-boot --release-dir /path/to/verified-release
+bash installer/install.sh --repair-boot --version v0.1.0-public --release-dir /path/to/verified-release
 ```
 
-Or flash a previously known-good `boot.img` directly after verifying its SHA-256 checksum:
+`installer/install.sh` enforces `installer/fastboot-guard.sh`, which permits flashing **only** the `boot` partition and refuses writes to `sboot`, `pit`, `efs`, `sec_efs`, `modem`, `lk3rd`, `vbmeta`, or `dtbo`.
+
+Or flash a previously verified `boot.img` directly after verifying `SHA256SUMS.txt`:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-fastboot flash boot naomi-linux-sm-g985f-boot.img
-fastboot reboot
+bash installer/fastboot-guard.sh --mode safe-flash -- flash boot naomi-linux-sm-g985f-boot.img
+bash installer/fastboot-guard.sh --mode safe-flash -- reboot
 ```
+
+## Rollback to Previous Signed Naomi Boot Image
+
+```bash
+bash installer/install.sh --rollback --version v0.1.0-public --release-dir /path/to/verified-release
+```
+
+## USB Serial (`ttyGS0`) & USB Ethernet (`usb0`) Recovery
+
+When booted into Naomi Linux or the USB recovery image (`naomi-linux-sm-g985f-recovery.img`), connecting a USB-C cable to a Linux host exposes:
+- **USB Ethernet (`usb0`):** `172.16.42.1/24` (assign `172.16.42.2/24` on the host, then `ssh <user>@172.16.42.1`)
+- **USB Serial (`ttyGS0` / `/dev/ttyACM0` on host):** `115200 8N1` non-blocking serial recovery console managed by `naomi-ttygs0.service` (parks cleanly on battery-only boot and resumes automatically on USB reconnect).
 
 ## Rollback to Stock Android
 
@@ -22,7 +36,7 @@ To return to stock Samsung firmware:
 1. Boot the device into Samsung Download Mode (Odin / Heimdall mode).
 2. Flash your own verified stock `SM-G985F` `AP` / `BL` / `CP` / `CSC` firmware package via Heimdall or Odin.
 
-> **Verification Boundary:** Only `boot` partition reflashing via LK3rd fastboot has been tested on prior Naomi builds. Full stock-Android restoration has NOT been executed during this offline build and depends on your own verified stock backup.
+> **Verification Boundary:** Only `boot` partition reflashing via LK3rd fastboot has been exercised on prior Naomi builds. Full stock-Android restoration has not been executed during offline qualification and depends on your own verified stock backup.
 
 ## Stock Outer Stub Repacking (If Required by S-Boot)
 

@@ -1,4 +1,4 @@
-name: Static, Security, and Privacy Verification
+name: Static, Security, and Offline Qualification
 
 on:
   push:
@@ -16,11 +16,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install host verification tools
+        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler gcc make
+
       - name: Static config & syntax validation
         run: bash tests/test-static-config.sh
 
       - name: Recursive secret & privacy scan
         run: python3 security/audit-secret-scan.py .
 
-      - name: Installer offline security test suite (N-007/N-008/N-010)
-        run: python3 tests/test-installer-offline.py
+      - name: Display, font, orientation & adaptive MOTD tests
+        run: python3 tests/test-display-and-motd.py
+
+      - name: Non-blocking ttyGS0 supervisor tests
+        run: python3 tests/test-usb-ttygs0.py
+
+      - name: Buffyboard N-005 uinput filter unit tests
+        run: make -C userspace/uinput-filter host-test
+
+      - name: Full 20-check offline qualification & M5 installer suite (106 tests)
+        run: python3 tests/test-offline-qualification.py
