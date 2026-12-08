@@ -10,6 +10,10 @@ LINUX_TARBALL="${NAOMI_LINUX_TARBALL:?Set NAOMI_LINUX_TARBALL to linux-6.12.119.
 OUT_DIR="${NAOMI_KERNEL_OUT:-$REPO_ROOT/build/kernel}"
 JOBS="${NAOMI_JOBS:-$(nproc)}"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-builder}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-naomi-linux}"
+export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-2026-12-08 00:00:00 UTC}"
+export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 
 mkdir -p "$OUT_DIR"
 WORK_BASE="${NAOMI_WORK_BASE:-$OUT_DIR}"
@@ -90,6 +94,10 @@ for sym in brcmf_s2mpu_init_dev acpm_probe max77705_charger_force_disable_locked
 done
 grep -a -F -q 'S2MPU preallocated' "$OBJ_DIR/arch/arm64/boot/Image" || {
     echo "ERROR: Boot-056 'S2MPU preallocated' string missing from Image" >&2
+    exit 1
+}
+grep -a -F -q '(builder@naomi-linux)' "$OBJ_DIR/arch/arm64/boot/Image" || {
+    echo "ERROR: Clean reproducible build banner '(builder@naomi-linux)' missing from Image" >&2
     exit 1
 }
 grep -a -F -q 'TER16x32' "$OBJ_DIR/arch/arm64/boot/Image" || {

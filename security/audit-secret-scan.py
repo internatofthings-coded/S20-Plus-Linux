@@ -26,11 +26,19 @@ PATTERNS = [
 
 SKIP_DIRS = {".git", "__pycache__", "build-work", "build", "release-out"}
 SKIP_SELF_NAMES = {"audit-secret-scan.py", "test-secret-scan.sh", "PRIVACY-AUDIT-REPORT.md"}
+# Upstream Debian stock config files containing commented documentation RFC1918 examples
+STOCK_COMMENT_ONLY_RFC1918 = {"etc/security/access.conf", "etc/ssl/openssl.cnf"}
 
 
-def scan_bytes(label: str, data: bytes, findings: list[str]) -> None:
+def scan_bytes(label: str, data: bytes, findings: list[str], archive_rel: str = "") -> None:
     for name, rx in PATTERNS:
-        for m in rx.finditer(data):
+        if name == "rfc1918_192_168" and archive_rel in STOCK_COMMENT_ONLY_RFC1918:
+            # Strip pure comment lines (#...) while still scanning all active config lines
+            active = b"\n".join(ln for ln in data.splitlines() if not ln.lstrip().startswith(b"#"))
+            target = active
+        else:
+            target = data
+        for m in rx.finditer(target):
             snippet = m.group(0)[:60].decode("utf-8", errors="replace")
             findings.append(f"{label}: [{name}] matched {snippet!r}")
 
@@ -71,7 +79,7 @@ def scan_file(path: Path, findings: list[str]) -> None:
                 if is_config_area and m.size <= 4 * 1024 * 1024:
                     f = tf.extractfile(m)
                     if f is not None:
-                        scan_bytes(f"{path}!{norm}", f.read(), findings)
+                        scan_bytes(f"{path}!{norm}", f.read(), findings, archive_rel=norm)
                 if norm.startswith("etc/ssh/ssh_host_") and norm.endswith("_key"):
                     findings.append(f"{path}!{norm}: [prebaked_ssh_host_key] must not exist in image")
                 if norm == "etc/machine-id" and m.size > 0:

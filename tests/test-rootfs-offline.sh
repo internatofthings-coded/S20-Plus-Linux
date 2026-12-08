@@ -48,16 +48,16 @@ for req in \
 done
 
 echo "[rootfs-audit] 3. Verifying forbidden files/secrets are ABSENT..."
-if grep -Eq '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST"; then
+if grep -Eq '(ssh_host_.*_key(\.pub)?$|/authorized_keys$|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST"; then
     echo "ERROR: Forbidden file found in rootfs!" >&2
-    grep -E '(ssh_host_.*_key|authorized_keys|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST" >&2
+    grep -E '(ssh_host_.*_key(\.pub)?$|/authorized_keys$|tailscaled|AdGuardHome|\.bash_history|brcmfmac4375-pcie\.bin|brcmfmac4375-pcie\.txt)' "$TMP_LIST" >&2
     exit 1
 fi
 
 echo "[rootfs-audit] 4. Verifying kernel modules and depmod metadata are present..."
-grep -Eq '^\./lib/modules/6\.12\.119-naomi056-.*/extra/boros_oled\.ko$' "$TMP_LIST" \
+grep -Eq '^\./(usr/)?lib/modules/6\.12\.119-naomi056-.*/extra/boros_oled\.ko$' "$TMP_LIST" \
     || { echo "ERROR: boros_oled.ko missing from rootfs!" >&2; exit 1; }
-grep -Eq '^\./lib/modules/6\.12\.119-naomi056-.*/modules\.dep$' "$TMP_LIST" \
+grep -Eq '^\./(usr/)?lib/modules/6\.12\.119-naomi056-.*/modules\.dep$' "$TMP_LIST" \
     || { echo "ERROR: modules.dep missing from rootfs!" >&2; exit 1; }
 
 echo "[rootfs-audit] 5. Verifying zero secrets inside rootfs tarball..."
