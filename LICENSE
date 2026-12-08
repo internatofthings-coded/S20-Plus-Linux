@@ -3,8 +3,8 @@
 Naomi Linux is a multi-licensed distribution:
 
 - **Kernel patches, device trees, kernel config, `boros_oled.c`, and `uniLoader` patches** (`kernel/`, `device/sm-g985f/uniloader/`): **GNU General Public License v2.0 only (`GPL-2.0-only`)**. Full text in [LICENSES/GPL-2.0-only.txt](LICENSES/GPL-2.0-only.txt).
-- **Installer, build scripts, userspace configurations, documentation, and tests** (`installer/`, `scripts/`, `rootfs/`, `security/`, `tests/`, `docs/`): **MIT License**. Full text in [LICENSES/MIT.txt](LICENSES/MIT.txt).
-- **Debian 13 (`trixie`) ARM64 packages** included in built root filesystem images: governed by their respective DFSG-compliant upstream and Debian licenses (see `/usr/share/doc/*/copyright` inside the rootfs and the CycloneDX SBOM).
+- **Installer, build scripts, userspace configurations, compatibility filter (`userspace/uinput-filter/`), documentation, and tests** (`installer/`, `scripts/`, `rootfs/`, `security/`, `tests/`, `docs/`): **MIT License**. Full text in [LICENSES/MIT.txt](LICENSES/MIT.txt).
+- **Debian 13 (`trixie`) ARM64 packages** included in built root filesystem and initramfs images: governed by their respective DFSG-compliant upstream and Debian licenses, including `GPL-2.0-only`, `GPL-3.0-or-later` ([LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt)), and `LGPL-2.1-or-later` ([LICENSES/LGPL-2.1-or-later.txt](LICENSES/LGPL-2.1-or-later.txt)). Per-package copyright files are preserved under `/usr/share/doc/*/copyright` inside the rootfs image, and exact package versions are cataloged in `naomi-linux-sbom.cdx.json` and `naomi-linux-installed-packages.tsv`.
 - **Proprietary firmware:** Excluded from this repository and all release artifacts. See [firmware/README.md](firmware/README.md).
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream provenance and attribution.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream commits, source digests, dependency versions, and attribution.

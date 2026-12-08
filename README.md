@@ -5,7 +5,7 @@
 >
 > - **Physically Unqualified:** Independently built images have passed **Static**, **Offline/Synthetic**, and **QEMU ARM64** qualification only. They have **NOT** been flashed or booted on physical `SM-G985F` hardware.
 > - **Installer Not Ready for End Users:** `installer/install.sh` intentionally fails closed until dedicated public signing keys are enrolled, and the recovery SSH provisioning mechanism (`sshd` + public-safe ephemeral per-session key injection) is **incomplete**.
-> - **No Prebuilt Binaries Distributed Yet:** `v0.1.0-alpha.1` is a **source-only** public preview. Prebuilt boot, recovery, and Debian 13 rootfs images will **not** be uploaded to GitHub Releases until complete GPL/LGPL corresponding-source archives, independent Codex/Daybreak security review, recovery SSH completion, and physical hardware qualification are satisfied.
+> - **No Production Stable Binaries Yet:** Prebuilt release artifacts are built and verified through **QEMU ARM64** qualification, while stable end-user release status remains gated on independent third-party security review, ephemeral-key recovery SSH completion, full Debian 13 source mirroring, production Ed25519 key enrollment, and physical `SM-G985F` hardware qualification.
 
 Native **Debian 13 (`trixie`) ARM64** Linux distribution project for the **Samsung Galaxy S20+ (`SM-G985F`, Exynos 990 / `y2s`)**.
 
@@ -19,8 +19,8 @@ Naomi Linux aims to provide 100% open-source Android boot v2 images (`uniLoader`
 | **Offline & Synthetic Qualification** | **PASS** | 20/20 offline qualification checks, 106/106 M5 installer tests, `ttyGS0` (9/9), display/MOTD (8/8), N-005 uinput filter parity, `avbtool` verification |
 | **QEMU ARM64 First-Boot Qualification** | **PASS** | Live `6.12.119-naomi056-public` + clean initramfs + Debian 13 rootfs (`nftables` default-deny active, fresh `machine-id` & SSH host key, locked passwords, `boros_oled.ko` vermagic match) |
 | **Recovery SSH Provisioning Mechanism** | **INCOMPLETE** | Recovery initramfs is currently a keyless USB gadget shell without `sshd` or per-session ephemeral host-injected keys; live `--install`/`--reinstall` over SSH is incomplete |
-| **Independent Security Review (Codex/Daybreak)** | **PENDING** | Scheduled before any binary release or physical qualification promotion |
-| **GPL/LGPL Corresponding-Source Archival** | **PENDING** | Current source archive includes Naomi patches/scripts only; full upstream Linux `6.12.119`, `uniLoader@0bd1dd1`, and matching Debian 13 source packages must be archived alongside any distributed binaries |
+| **Independent Third-Party Security Review** | **PENDING** | Scheduled before stable release or physical qualification promotion |
+| **GPL/LGPL Corresponding-Source Archival** | **PARTIAL (Kernel + uniLoader Ready)** | Exact upstream `linux-6.12.119.tar.xz`, `uniLoader@0bd1dd1`, Naomi patches/scripts, and `GPL-2.0`/`GPL-3.0`/`LGPL-2.1`/`MIT` texts are packaged; matching Debian 13 source package archival is tracked before stable binary distribution |
 | **Physical Hardware Qualification (`SM-G985F`)** | **NOT YET EXECUTED** | Required before end-user installer or stable release status |
 | **Production Public Signing Key Enrollment** | **PENDING (Admin Gate)** | `installer/install.sh` fails closed (`UNCONFIGURED_ENROLL_PRODUCTION_RELEASE_KEY`) |
 

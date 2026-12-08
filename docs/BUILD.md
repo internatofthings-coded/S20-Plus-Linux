@@ -42,6 +42,7 @@ cp userspace/uinput-filter/libnaomi_uinput_filter.so build/libnaomi_uinput_filte
 
 ```bash
 NAOMI_VERSION=v0.1.0-public \
+NAOMI_LINUX_TARBALL=build/sources/linux-6.12.119.tar.xz \
 NAOMI_KERNEL_IMAGE=build/kernel/Image \
 NAOMI_MODULES_TAR="build/kernel/naomi-linux-modules-$(cat build/kernel/kernel.release).tar.gz" \
 NAOMI_KERNEL_RELEASE="$(cat build/kernel/kernel.release)" \

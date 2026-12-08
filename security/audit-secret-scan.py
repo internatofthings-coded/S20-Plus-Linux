@@ -18,7 +18,7 @@ PATTERNS = [
     ("github_token", re.compile(rb"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
     ("tailscale_key", re.compile(rb"\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{16,}\b")),
     ("shadow_hash", re.compile(rb"\$(?:6|y|5|2[aby])\$[A-Za-z0-9./$]{20,}")),
-    ("private_host_or_user", re.compile(rb"\b(?:geminidev|codexdev|s20admin|NinevehDLP|boros-enrollment|naomipub)\b")),
+    ("ssh_home_key_path", re.compile(rb"/home/[A-Za-z0-9._-]+/\.ssh/")),
     ("tailscale_cgnat_ip", re.compile(rb"\b100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     ("rfc1918_192_168", re.compile(rb"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
     ("ssh_pubkey_literal", re.compile(rb"\bssh-(?:ed25519|rsa)\s+AAAA[A-Za-z0-9+/=]{32,}")),
@@ -84,6 +84,8 @@ def scan_file(path: Path, findings: list[str]) -> None:
                     findings.append(f"{path}!{norm}: [prebaked_ssh_host_key] must not exist in image")
                 if norm == "etc/machine-id" and m.size > 0:
                     findings.append(f"{path}!{norm}: [nonempty_machine_id] size={m.size}")
+                if norm.startswith("usr/local/") and ("/__pycache__/" in norm or norm.endswith(".pyc")):
+                    findings.append(f"{path}!{norm}: [host_pycache_leak] must not ship host bytecode in overlay")
         return
 
     scan_bytes(str(path), raw, findings)
@@ -102,10 +104,30 @@ def scan_tree(root: Path, findings: list[str]) -> int:
     return count
 
 
+def load_extra_patterns(path: Path) -> None:
+    """Optionally load local private-infrastructure regexes (one per line) without committing them."""
+    for idx, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        PATTERNS.append((f"extra_pattern_{idx}", re.compile(line.encode("utf-8"))))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Recursive secret/privacy scanner for Naomi-Linux")
+    ap.add_argument(
+        "--extra-patterns-file",
+        type=Path,
+        default=Path(os.environ["NAOMI_EXTRA_SCAN_PATTERNS_FILE"])
+        if os.environ.get("NAOMI_EXTRA_SCAN_PATTERNS_FILE")
+        else None,
+        help="Optional local file of extra regex patterns (one per line) to reject",
+    )
     ap.add_argument("paths", nargs="+", type=Path, help="Files or directories to scan")
     args = ap.parse_args()
+
+    if args.extra_patterns_file is not None:
+        load_extra_patterns(args.extra_patterns_file)
 
     findings: list[str] = []
     scanned = 0

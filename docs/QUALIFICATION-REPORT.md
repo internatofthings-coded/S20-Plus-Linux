@@ -49,22 +49,24 @@ Naomi Linux strictly separates verification tiers. Passing Tiers 1–3 does **no
 |---|---|---|
 | `naomi-linux-sm-g985f-boot.img` | 57 MiB (`59,768,832` B) | `57cb950e3ecd49d4f27875e0eb9bcb57584c854be74a497b273341963339350c` |
 | `naomi-linux-sm-g985f-recovery.img` | 57 MiB (`59,768,832` B) | `8051223af16a296906a9ee3c5cd049d3466b576dc04cb9b1fdd1bed4e00f9f74` |
-| `naomi-linux-debian13-arm64-rootfs.tar.zst` | 92 MiB | `5e6eb581aeb0e0abafb9f6574a6984f069e47ad7cac44c4a77804fe48c3bc239` |
+| `naomi-linux-debian13-arm64-rootfs.tar.zst` | 92 MiB | `b4db8e010f629e179bb7a0dd79277fa9552fa6eb852240c25125405d0219a4f5` |
 | `naomi-linux-components-v0.1.0-public.tar.zst` | 6.7 MiB | `072a31a4980bc1de712b662eeccb71e667e55888457cd12348db42b52af93a36` |
 | `naomi-linux-modules-6.12.119-naomi056-public.tar.gz` | 7.5 MiB | `789158e0b141ab45172d7bccbf735c9b28a4e66f125897bab9e692a5e6639dbf` |
 | `naomi-linux-sm-g985f-uniLoader` | 27 MiB | `f6844dee46de1a328f8bb8841c0966411af91902a50a3ff7e1e43c683914cc17` |
 | `naomi-linux-sm-g985f-initramfs.cpio` | 3.6 MiB (gzipped cpio) | `c2da1a9d6399582be6def5655548f9ef2732011e2d34ec5ca911b1975642eb2a` |
 | `naomi-linux-sm-g985f-recovery-initramfs.cpio` | 6.5 MiB (gzipped cpio) | `346605c1824427173b769c0e5929384dd85c476e3dd49aecc38458246f9dc388` |
 | `exynos990-y2s.dtb` | 80 KiB | `75ccfa0dcae5aefd48a556c42e1d93640e95d4ac956d787069cdf36377af4383` |
-| `naomi-linux-gpl-source-v0.1.0-public.tar.xz` | 131 KiB | `5c792c316c1ba9d7e716b5c1f1c95cce20f718b077cf46a9e55ff2a34d4865b8` |
-| `naomi-linux-sbom.cdx.json` | 32 KiB (174 components) | `44ff422aa44a3645afdc4dbf9b485ccc204827b1ee29370c3b46367b62a0358d` |
-| `naomi-linux-provenance.intoto.json` | 3.6 KiB (15 subjects) | `8b2e870cc37bc888da83efa4131f0a0d611ffe559827b13ff39e2c6171b1b537` |
+| `naomi-linux-gpl-source-v0.1.0-public.tar.xz` | 149 KiB | `a77628d6760a9c67ca7df0ac4502173958a52bf444e31d7e8db5b745af37e949` |
+| `uniLoader-0bd1dd1-source.tar.xz` | 224 KiB | `5f87040c4ead50ca089c04bf93ed85049eb05d8567fe5d1a79c497f66010f63e` |
+| `linux-6.12.119.tar.xz` | 143 MiB | `143b287965acb9e270095b95894e59e2eba306d7e1f6b260d4ba74fca70c0333` |
+| `naomi-linux-sbom.cdx.json` | 32 KiB (174 components) | `c8a7e6b5334f4885d2116daa9f80b0be61c16cbd739c2b34fc55800d7c34c421` |
+| `naomi-linux-provenance.intoto.json` | 4.0 KiB (17 subjects) | `2dd69fe697f1775dcec9f73d159d420f17800c9fcca248970dfba48e00406718` |
 | `install.sh` | 41 KiB | `18f2710b577c792aac0017792e42494cf9c1394c0e2c3826ceb6d7cee91f1bf5` |
 | `fastboot-guard.sh` | 4.6 KiB | `9e135fcbb1d58cc90f13ae8fe51951cf69a5e52f1069e7cd60241b6097098e6e` |
 | `sign-release-manifest.py` | 5.2 KiB | `acafc08197d5983199e116504b0d21eb76fa24eff2a2874cabb2bff78804a72b` |
 | `naomi-linux-installed-packages.tsv` | 8.4 KiB (170 packages) | `836ed1007e94661bb47847c5c187e3060cc346ae1dd422459d55ffb30061725c` |
 
-All release assets are well under GitHub Releases' 2 GiB single-file limit and passed `scripts/verify-release.sh` (`RELEASE_VERIFY_OK`, 0 secret/privacy findings across all 17 files).
+All release assets are well under GitHub Releases' 2 GiB single-file limit and passed `scripts/verify-release.sh` (`RELEASE_VERIFY_OK`, 0 secret/privacy findings across all release files).
 
 ---
 

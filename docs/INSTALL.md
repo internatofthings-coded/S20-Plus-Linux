@@ -13,7 +13,40 @@
 
 > **UNSIGNED AVB LIMITATION:** Naomi Linux boot images include an AVB SHA-256 hash footer with `--algorithm NONE` (rollback index `0`) so the installer never modifies bootloader trust chains or triggers irreversible rollback fuses. Host-side Ed25519 release signatures authenticate downloads on the host computer only; they do **not** establish device-enforced Verified Boot.
 
-## Developer Inspection & Offline Verification Only (`v0.1.0-alpha.1`)
+## Manual Installation From Prebuilt Release Assets (No Compilation Required)
+
+When prebuilt release assets are downloaded from a GitHub Release (`naomi-linux-sm-g985f-boot.img`, `naomi-linux-sm-g985f-recovery.img`, `naomi-linux-debian13-arm64-rootfs.tar.zst`, `fastboot-guard.sh`, and `SHA256SUMS.txt`), testers can install Naomi Linux on an unlocked `SM-G985F` (`y2s`) with **LK3rd** without compiling the kernel or rootfs:
+
+1. **Verify SHA-256 checksums on your Linux host:**
+   ```bash
+   sha256sum -c SHA256SUMS.txt --ignore-missing
+   chmod +x fastboot-guard.sh
+   ```
+2. **Confirm `SM-G985F` (`y2s`) in LK3rd fastboot mode (read-only):**
+   ```bash
+   ./fastboot-guard.sh --mode read-only -- devices
+   ./fastboot-guard.sh --mode read-only -- getvar product
+   ./fastboot-guard.sh --mode read-only -- getvar version-bootloader
+   ```
+3. **Boot the keyless USB recovery environment (non-destructive):**
+   ```bash
+   ./fastboot-guard.sh --mode safe-flash -- boot naomi-linux-sm-g985f-recovery.img
+   ```
+4. **Verify UFS `userdata` (`sda32`) geometry and extract the rootfs inside recovery:**
+   Confirm `/sys/class/block/sda32/uevent` reports `PARTNAME=userdata`, `PARTN=32`, and `PARTUUID=52444e41-494f-2044-7573-657264617461` (`sda13=lk3rd`, `sda33=boot`), then format and extract:
+   ```sh
+   mkfs.ext4 -F -L naomi-root /dev/disk/by-partuuid/52444e41-494f-2044-7573-657264617461
+   mount /dev/disk/by-partuuid/52444e41-494f-2044-7573-657264617461 /mnt/naomi
+   tar --zstd -xpf /tmp/naomi-linux-debian13-arm64-rootfs.tar.zst -C /mnt/naomi
+   sync && umount /mnt/naomi
+   ```
+5. **Flash ONLY the `boot` partition via `fastboot-guard.sh` and reboot:**
+   ```bash
+   ./fastboot-guard.sh --mode safe-flash -- flash boot naomi-linux-sm-g985f-boot.img
+   ./fastboot-guard.sh --mode safe-flash -- reboot
+   ```
+
+## Developer Inspection & Offline Verification (`installer/install.sh`)
 
 Developers and security reviewers can inspect the M5 installer and run offline read-only/synthetic verification suites without touching physical hardware:
 
@@ -29,7 +62,7 @@ python3 tests/test-offline-qualification.py
 
 ## Intended End-User Flow (Blocked Until Post-Review Binary Release)
 
-Once independent Codex/Daybreak security review, recovery SSH ephemeral key injection, GPL corresponding-source archival, physical `SM-G985F` qualification, and production signing key enrollment are complete, the installer is designed to:
+Once independent third-party security review, recovery SSH ephemeral key injection, full Debian 13 corresponding-source archival, physical `SM-G985F` qualification, and production signing key enrollment are complete, the automated installer is designed to:
 
 1. Verify `SHA256SUMS.txt` and pinned Ed25519 production release manifest signatures (`release_channel="production"`) inside a private `0700` staging directory with `O_NOFOLLOW|O_NONBLOCK` and point-of-use TOCTOU re-verification.
 2. Enforce read-only fastboot in `--check` / `--dry-run` via `installer/fastboot-guard.sh` and confirm a single `SM-G985F` (`y2s`) device in LK3rd fastboot mode.

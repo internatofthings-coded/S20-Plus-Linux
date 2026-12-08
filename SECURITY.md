@@ -2,7 +2,7 @@
 
 ## Current Status (`v0.1.0-alpha.1` Developer Preview)
 
-> **Experimental / Pre-Review Status:** Naomi Linux `v0.1.0-alpha.1` is an early **source-only developer preview** awaiting independent Codex/Daybreak security review, completion of ephemeral-key recovery SSH provisioning, GPL corresponding-source archival, and physical `SM-G985F` hardware qualification. The installer is **not** ready for end users and no prebuilt binaries are distributed yet.
+> **Experimental / Pre-Review Status:** Naomi Linux `v0.1.0-alpha.1` / `v0.1.0-public` is an experimental pre-release awaiting independent third-party security review, completion of ephemeral-key recovery SSH provisioning, full Debian 13 corresponding-source archival, production signing key enrollment, and physical `SM-G985F` hardware qualification. The automated installer fails closed until production signing keys are enrolled.
 
 ## Supported Versions
 

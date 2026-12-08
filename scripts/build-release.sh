@@ -17,6 +17,7 @@ DEBIAN_POOL="${NAOMI_DEBIAN_POOL:?Set NAOMI_DEBIAN_POOL}"
 WIFI_POOL="${NAOMI_WIFI_POOL:-$DEBIAN_POOL}"
 BOOTSTRAP_TAR="${NAOMI_BOOTSTRAP_TAR:?Set NAOMI_BOOTSTRAP_TAR}"
 UNILOADER_SRC="${NAOMI_UNILOADER_SRC:?Set NAOMI_UNILOADER_SRC}"
+LINUX_TARBALL="${NAOMI_LINUX_TARBALL:-}"
 UINPUT_FILTER_SO="${NAOMI_UINPUT_FILTER_SO:-}"
 
 mkdir -p "$OUT_DIR"
@@ -92,8 +93,18 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -C "$COMP_STAGE" -cf - naomi
     | zstd -T0 -6 -o "$OUT_DIR/naomi-linux-components-${VERSION}.tar.zst"
 rm -rf "$COMP_STAGE"
 
-tar --sort=name --owner=0 --group=0 --numeric-owner -cJf "$OUT_DIR/naomi-linux-gpl-source-${VERSION}.tar.xz" \
-    -C "$REPO_ROOT" kernel device/sm-g985f/uniloader userspace LICENSES LICENSE THIRD_PARTY_NOTICES.md
+tar --sort=name --owner=0 --group=0 --numeric-owner --exclude='__pycache__' --exclude='*.pyc' \
+    -cJf "$OUT_DIR/naomi-linux-gpl-source-${VERSION}.tar.xz" \
+    -C "$REPO_ROOT" kernel device/sm-g985f/uniloader userspace scripts LICENSES LICENSE THIRD_PARTY_NOTICES.md
+
+if [ -d "$UNILOADER_SRC/.git" ]; then
+    UNILOADER_REV="$(git -c safe.directory='*' -C "$UNILOADER_SRC" rev-parse --short=7 HEAD)"
+    git -c safe.directory='*' -C "$UNILOADER_SRC" archive --format=tar --prefix="uniLoader-${UNILOADER_REV}/" HEAD \
+        | xz -c > "$OUT_DIR/uniLoader-${UNILOADER_REV}-source.tar.xz"
+fi
+if [ -n "$LINUX_TARBALL" ] && [ -f "$LINUX_TARBALL" ]; then
+    cp -f "$LINUX_TARBALL" "$OUT_DIR/$(basename "$LINUX_TARBALL")"
+fi
 
 echo "=== [6/7] Generating CycloneDX 1.5 SBOM & SLSA Build Provenance ==="
 python3 "$REPO_ROOT/scripts/generate-sbom.py" \

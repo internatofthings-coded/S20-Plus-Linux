@@ -5,10 +5,10 @@
 2. **Incomplete Recovery SSH Installation Mechanism:**
    - Live `--install` and `--reinstall` in `installer/install.sh` expect an authenticated SSH server (`root@172.16.42.1`) and `/usr/local/sbin/naomi-recovery-attest` inside the USB recovery environment.
    - The current clean recovery initramfs (`device/sm-g985f/recovery/build-recovery-initramfs.py`) intentionally ships with **zero pre-baked private keys** and does **not** yet bundle `sshd` or host-generated per-session ephemeral recovery key injection. Static reusable SSH/attestation private keys must never be embedded in a publicly downloadable recovery image.
-3. **Pending Independent Security Review (Codex / Daybreak):**
-   - Independent security review of the kernel patches, M5 installer, fastboot guard, recovery attestation architecture, `ttyGS0` supervisor, `libnaomi_uinput_filter.so`, and rootfs hardening is pending and required before binary publication.
-4. **Pending Complete GPL / LGPL Corresponding-Source Archival (No Prebuilt Binaries Yet):**
-   - Prebuilt binaries are **withheld** in `v0.1.0-alpha.1`. The local `naomi-linux-gpl-source-*.tar.xz` archive currently bundles Naomi's patches, configs, and scripts only; before distributing any prebuilt binaries publicly, complete corresponding source archives must be hosted for upstream Linux `6.12.119`, `ivoszbg/uniLoader@0bd1dd1`, and all matching Debian 13 (`trixie`) GPL/LGPL packages, along with full `GPL-3.0-or-later` and `LGPL-2.1-or-later` license texts.
+3. **Pending Independent Third-Party Security Review:**
+   - Independent third-party security review of the kernel patches, M5 installer, fastboot guard, recovery attestation architecture, `ttyGS0` supervisor, `libnaomi_uinput_filter.so`, and rootfs hardening is pending and required before stable publication.
+4. **GPL / LGPL Corresponding-Source Archival Status:**
+   - Exact upstream `linux-6.12.119.tar.xz`, `ivoszbg/uniLoader@0bd1dd1`, Naomi kernel patches/configs/scripts, and full `GPL-2.0-only`, `GPL-3.0-or-later`, `LGPL-2.1-or-later`, and `MIT` license texts are packaged alongside the release candidate. Archiving exact matching Debian 13 (`trixie`) source packages (`.dsc`, `.orig.tar.*`, `.debian.tar.*`) for all 170 rootfs packages listed in `naomi-linux-installed-packages.tsv` remains a mandatory gate before stable binary distribution.
 5. **Production Public-Edition Signing Key Enrollment Required Before Live Flashing:**
    - `installer/install.sh` intentionally **fails closed** (`UNCONFIGURED_ENROLL_PRODUCTION_RELEASE_KEY`, `NAOMI_ALLOW_SYNTHETIC_QUALIFICATION=0`) until a dedicated public-edition offline Ed25519 keypair (never reusing personal Naomi keys) is generated and enrolled.
 6. **Proprietary Wi-Fi Firmware Excluded:**

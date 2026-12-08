@@ -20,7 +20,7 @@ bash -n "$REPO_ROOT/rootfs/overlay/etc/profile.d/99-naomi-motd.sh"
 
 echo "[static] Checking Python syntax..."
 for f in $(find "$REPO_ROOT" -name '*.py' ! -path '*/.git/*' ! -path '*/build/*' ! -path '*/release-out/*' | sort); do
-    python3 -m py_compile "$f"
+    python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$f"
 done
 
 echo "[static] Checking JSON files..."

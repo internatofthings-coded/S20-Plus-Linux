@@ -43,6 +43,7 @@ fi
 cp -f "$BOOTSTRAP_TAR" "$WORK/stage/bootstrap-stage1.tar"
 cp -f "$MODULES_TAR" "$WORK/stage/modules.tar.gz"
 cp -a "$REPO_ROOT/rootfs/overlay/." "$WORK/stage/overlay/"
+find "$WORK/stage/overlay" \( -type d -name '__pycache__' -o -type f -name '*.pyc' \) -exec rm -rf {} +
 
 if [ -n "$UINPUT_FILTER_SO" ] && [ -f "$UINPUT_FILTER_SO" ]; then
     mkdir -p "$WORK/stage/overlay/usr/local/lib/naomi"

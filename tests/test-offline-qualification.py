@@ -76,8 +76,11 @@ def main() -> int:
 
     # Q11: Recovery attestation helper present & valid
     att_path = REPO_ROOT / "device" / "sm-g985f" / "recovery" / "naomi-recovery-attest"
-    r_a = subprocess.run([sys.executable, "-m", "py_compile", str(att_path)], capture_output=True)
-    check("Q11", "Recovery session attestation helper valid", att_path.is_file() and r_a.returncode == 0, "py_compile PASS")
+    r_a = subprocess.run(
+        [sys.executable, "-B", "-c", "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'), filename=sys.argv[1])", str(att_path)],
+        capture_output=True,
+    )
+    check("Q11", "Recovery session attestation helper valid", att_path.is_file() and r_a.returncode == 0, "ast.parse PASS")
 
     # Q12: Userspace uinput N-005 compatibility filter unit tests pass
     r_u = subprocess.run(["make", "-C", str(REPO_ROOT / "userspace" / "uinput-filter"), "host-test"], capture_output=True, text=True)
