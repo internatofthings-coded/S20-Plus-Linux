@@ -1,14 +1,15 @@
 # Changelog
 
+## v0.1.0-public (Experimental Pre-Release — SM-G985F / Exynos 990)
+
+> **Experimental & Not Physically Qualified:** Downloadable pre-release candidate that passed Static, Offline/Synthetic (20/20 checks & 106/106 M5 installer security tests), and ARM64 QEMU first-boot qualification, packaged with complete GPL/LGPL corresponding-source archives. Physical `SM-G985F` hardware qualification, independent third-party security review, ephemeral-key recovery SSH provisioning, and production publisher Ed25519 key enrollment remain pending before stable promotion. `installer/install.sh` is preserved **fail-closed**.
+
+### Added & Resolved in `v0.1.0-public`
+- **Complete GPL/LGPL corresponding-source distribution:** Added `rootfs/fetch-debian-sources.py` and pinned `rootfs/packages/debian-trixie-sources.sha256` covering all **175/175** Debian 13 `Source`, `Built-Using`, and `Static-Built-Using` source packages (`548` SHA-256 & `.dsc`-verified files packaged in `naomi-linux-debian13-source-v0.1.0-public.tar` + `naomi-linux-debian13-sources.tsv`), alongside exact upstream `linux-6.12.119.tar.xz`, `uniLoader-0bd1dd1-source.tar.xz`, `naomi-linux-gpl-source-v0.1.0-public.tar.xz`, and full `GPL-2.0-only`, `GPL-3.0-or-later`, `LGPL-2.1-or-later`, and `MIT` license texts in `LICENSES/`.
+- **Privacy & cleanliness remediation:** Fixed rootfs overlay packaging in `rootfs/build-rootfs.sh` and `tests/test-static-config.sh` so host `__pycache__/*.pyc` bytecode files are never staged into distributed rootfs archives, rebuilt the clean Debian 13 ARM64 rootfs in QEMU, removed internal development tracking records from `HEAD`, and generalized `security/audit-secret-scan.py` with `--extra-patterns-file`.
+- **SM-G985F manual installation guide & trust-boundary clarity:** Documented concise manual installation from prebuilt binaries without compiling (`docs/INSTALL.md`), explicitly distinguishing unsigned AVB payload integrity (`--algorithm NONE`) from HTTPS `SHA256SUMS.txt` integrity and host-side cryptographic publisher authentication (`release-manifest.json.sig`, currently fail-closed).
+
 ## v0.1.0-alpha.1 (Early Public Developer Preview — Source Only)
-
-> **Experimental & Physically Unqualified:** Published for transparency, developer inspection, and independent third-party security review. Physical `SM-G985F` hardware qualification and automated signed-installer production key enrollment are still pending.
-
-### Scope & Disclosures
-- **Verification boundary:** Local release candidate (`v0.1.0-public`, built from qualification baseline `qualification-candidate-d3cd22d`) passed Static, Offline/Synthetic (20/20 + 106/106 M5 installer tests), and ARM64 QEMU first-boot qualification ([docs/QUALIFICATION-REPORT.md](docs/QUALIFICATION-REPORT.md)).
-- **Corresponding source & licensing:** Bundled upstream `linux-6.12.119.tar.xz`, `ivoszbg/uniLoader@0bd1dd1`, Naomi kernel patches/configs/scripts, and full `GPL-2.0-only`, `GPL-3.0-or-later`, `LGPL-2.1-or-later`, and `MIT` license texts; matching Debian 13 source package archival is tracked before stable binary distribution.
-- **Incomplete recovery SSH provisioning:** The clean recovery initramfs intentionally ships with zero private keys and does not yet include `sshd` or host-generated per-session ephemeral recovery key injection; automated end-user `--install`/`--reinstall` via `installer/install.sh` is not yet active.
-- **Pending gates before stable release:** Independent third-party security review, recovery SSH ephemeral key lifecycle completion, matching Debian 13 source package archival, physical `SM-G985F` hardware qualification, and dedicated public Ed25519 signing key enrollment.
 
 ### Included Source & Qualification Tooling (from Frozen Qualification Candidate `d3cd22d`)
 - Linux `6.12.119-naomi056-public` LTS ARM64 patch series (22 Exynos 990 hardware & Boot-056 security patches: N-001 through N-006, 384-slab preallocated S2MPU bounce pool with bounded async refill to 512 slabs) + `CONFIG_FONT_TER16x32=y` + `CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y` + sanitized reproducible kernel banner (`builder@naomi-linux`).

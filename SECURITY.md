@@ -1,8 +1,8 @@
 # Security Policy
 
-## Current Status (`v0.1.0-alpha.1` Developer Preview)
+## Current Status (`v0.1.0-public` Experimental Pre-Release)
 
-> **Experimental / Pre-Review Status:** Naomi Linux `v0.1.0-alpha.1` / `v0.1.0-public` is an experimental pre-release awaiting independent third-party security review, completion of ephemeral-key recovery SSH provisioning, full Debian 13 corresponding-source archival, production signing key enrollment, and physical `SM-G985F` hardware qualification. The automated installer fails closed until production signing keys are enrolled.
+> **Experimental & Not Physically Qualified:** Naomi Linux `v0.1.0-public` is an experimental pre-release that has passed Static, Offline/Synthetic, and ARM64 QEMU qualification only, with complete GPL/LGPL corresponding-source archives packaged alongside the release. Independent third-party security review, ephemeral-key recovery SSH provisioning, production publisher signing key enrollment, and physical `SM-G985F` hardware qualification remain pending before stable promotion. The automated installer (`installer/install.sh`) is preserved **fail-closed**.
 
 ## Supported Versions
 
@@ -27,5 +27,8 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
 - **Offline default-deny firewall:** `nftables` userspace is configured with `/etc/nftables.conf` (`policy drop` inbound) enabled before `network-pre.target` and `ssh.service`.
 - **Signed releases & strict synthetic/production separation:** `installer/install.sh` enforces pinned Ed25519 production release manifests (`release_channel="production"`), rejects synthetic qualification manifests, enforces read-only/allowlisted fastboot via `fastboot-guard.sh`, and fails closed until a dedicated public-edition production key is enrolled.
 - **Recovery SSH key lifecycle (open gate):** Static reusable SSH/attestation private keys must never be embedded in public recovery images; ephemeral host-generated per-session key injection is tracked as a mandatory pre-binary gate ([docs/RELEASE-POLICY.md](docs/RELEASE-POLICY.md)).
-- **Explicit AVB trust boundary:** Boot images use unsigned AVB SHA-256 hash footers (`--algorithm NONE`); host-side release signatures do not provide device-enforced Verified Boot.
+- **Integrity Verification vs. Cryptographic Publisher Authentication (Explicit AVB & Trust Boundary):**
+  - **Unsigned AVB Hash Footer (`--algorithm NONE`, rollback index `0`, `Authentication Block: 0 bytes`):** Verifies `boot.img` and `recovery.img` payload hash integrity only (accidental corruption detection). It does **not** verify publisher identity and does **not** establish device-enforced Verified Boot.
+  - **`SHA256SUMS.txt` over HTTPS:** Verifies bit-exact downloads from GitHub Releases transport; it does **not** provide offline cryptographic publisher authentication.
+  - **Pinned Ed25519 Release Manifest (`release-manifest.json.sig` in `installer/install.sh`):** Provides offline cryptographic publisher authentication on the host computer once dedicated public signing keys are enrolled (currently preserved **fail-closed**). Even when enrolled, host-side publisher signatures do **not** establish device-enforced Verified Boot.
 - **Kernel & runtime hardening:** See [security/threat-model.md](security/threat-model.md) and [docs/QUALIFICATION-REPORT.md](docs/QUALIFICATION-REPORT.md).

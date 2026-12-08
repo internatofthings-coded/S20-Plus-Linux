@@ -18,6 +18,8 @@ WIFI_POOL="${NAOMI_WIFI_POOL:-$DEBIAN_POOL}"
 BOOTSTRAP_TAR="${NAOMI_BOOTSTRAP_TAR:?Set NAOMI_BOOTSTRAP_TAR}"
 UNILOADER_SRC="${NAOMI_UNILOADER_SRC:?Set NAOMI_UNILOADER_SRC}"
 LINUX_TARBALL="${NAOMI_LINUX_TARBALL:-}"
+DEBIAN_META="${NAOMI_DEBIAN_META:-}"
+DEBIAN_SRC_POOL="${NAOMI_DEBIAN_SRC_POOL:-}"
 UINPUT_FILTER_SO="${NAOMI_UINPUT_FILTER_SO:-}"
 
 mkdir -p "$OUT_DIR"
@@ -104,6 +106,18 @@ if [ -d "$UNILOADER_SRC/.git" ]; then
 fi
 if [ -n "$LINUX_TARBALL" ] && [ -f "$LINUX_TARBALL" ]; then
     cp -f "$LINUX_TARBALL" "$OUT_DIR/$(basename "$LINUX_TARBALL")"
+fi
+if [ -n "$DEBIAN_META" ] && [ -n "$DEBIAN_SRC_POOL" ] && [ -d "$DEBIAN_META" ]; then
+    python3 "$REPO_ROOT/rootfs/fetch-debian-sources.py" \
+        --meta-dir "$DEBIAN_META" \
+        --pool-dir "$DEBIAN_POOL" \
+        --src-pool-dir "$DEBIAN_SRC_POOL" \
+        --base-sha256 "$REPO_ROOT/rootfs/packages/debian-trixie-base.sha256" \
+        --wifi-sha256 "$REPO_ROOT/rootfs/packages/debian-trixie-wifi.sha256" \
+        --sources-sha256-out "$REPO_ROOT/rootfs/packages/debian-trixie-sources.sha256" \
+        --sources-tsv-out "$OUT_DIR/naomi-linux-debian13-sources.tsv" \
+        --archive-out-dir "$OUT_DIR" \
+        --version "$VERSION"
 fi
 
 echo "=== [6/7] Generating CycloneDX 1.5 SBOM & SLSA Build Provenance ==="

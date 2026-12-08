@@ -9,7 +9,7 @@ Naomi Linux builds upon the following open-source projects, pinned upstream comm
 | **z3s-mainline-linux** | bentlybro | Exynos 990 board/bring-up reference | `GPL-2.0-only` | <https://github.com/bentlybro/z3s-mainline-linux> |
 | **Samsung SM-G985F Open Source** | Samsung Electronics | `G985FXXSGHWD4` kernel reference | `GPL-2.0-only` | <https://opensource.samsung.com/> |
 | **uniLoader** | Ivaylo Ivanov (`ivoszbg`) / uniLoader Contributors | Commit `0bd1dd1b55420bebf6ddf24a4e46b16372ae53fb` (`0bd1dd1`) | `GPL-2.0-only` | <https://github.com/ivoszbg/uniLoader> |
-| **Debian 13 (`trixie`) ARM64** | The Debian Project | 170 SHA-256-pinned `.deb` packages (`162 base + 8 wifi`, `trixie` / `trixie-updates` / `trixie-security`) | DFSG / Various (`GPL-2.0-only`, `GPL-3.0-or-later`, `LGPL-2.1-or-later`, MIT, BSD, etc.) | <https://deb.debian.org/debian/> (`rootfs/packages/debian-trixie-{base,wifi}.sha256`) |
+| **Debian 13 (`trixie`) ARM64** | The Debian Project | 170 SHA-256-pinned `.deb` packages (`162 base + 8 wifi`, `trixie` / `trixie-updates` / `trixie-security`) + all **175** matching Debian `Source` / `Built-Using` / `Static-Built-Using` source packages (`548` verified files) | DFSG / Various (`GPL-2.0-only`, `GPL-3.0-or-later`, `LGPL-2.1-or-later`, MIT, BSD, etc.) | <https://deb.debian.org/debian/> (`rootfs/packages/debian-trixie-{base,wifi,sources}.sha256`, `naomi-linux-debian13-source-v0.1.0-public.tar`) |
 | **Buffyboard / BuffyBox** (optional OSK reference) | postmarketOS / BuffyBox Contributors | Optional upstream source build | `GPL-3.0-or-later` | <https://gitlab.postmarketos.org/postmarketOS/buffybox> |
 
 ## Reference Build Toolchain Versions (`v0.1.0-public`)

@@ -56,17 +56,21 @@ Naomi Linux strictly separates verification tiers. Passing Tiers 1–3 does **no
 | `naomi-linux-sm-g985f-initramfs.cpio` | 3.6 MiB (gzipped cpio) | `c2da1a9d6399582be6def5655548f9ef2732011e2d34ec5ca911b1975642eb2a` |
 | `naomi-linux-sm-g985f-recovery-initramfs.cpio` | 6.5 MiB (gzipped cpio) | `346605c1824427173b769c0e5929384dd85c476e3dd49aecc38458246f9dc388` |
 | `exynos990-y2s.dtb` | 80 KiB | `75ccfa0dcae5aefd48a556c42e1d93640e95d4ac956d787069cdf36377af4383` |
-| `naomi-linux-gpl-source-v0.1.0-public.tar.xz` | 149 KiB | `a77628d6760a9c67ca7df0ac4502173958a52bf444e31d7e8db5b745af37e949` |
+| `naomi-linux-gpl-source-v0.1.0-public.tar.xz` | 149 KiB | `817543567e025b70904c5c72c7d4e8a7a7f6aceb53fc66644e6a3c6f42e3e66f` |
 | `uniLoader-0bd1dd1-source.tar.xz` | 224 KiB | `5f87040c4ead50ca089c04bf93ed85049eb05d8567fe5d1a79c497f66010f63e` |
 | `linux-6.12.119.tar.xz` | 143 MiB | `143b287965acb9e270095b95894e59e2eba306d7e1f6b260d4ba74fca70c0333` |
-| `naomi-linux-sbom.cdx.json` | 32 KiB (174 components) | `c8a7e6b5334f4885d2116daa9f80b0be61c16cbd739c2b34fc55800d7c34c421` |
-| `naomi-linux-provenance.intoto.json` | 4.0 KiB (17 subjects) | `2dd69fe697f1775dcec9f73d159d420f17800c9fcca248970dfba48e00406718` |
+| `naomi-linux-debian13-source-v0.1.0-public.tar` | 534 MiB (175 Debian source pkgs / 548 verified files) | `5e9f80ecc8d09acd2f08518ea0a645d8b5577a9bd006f3d98465cf5ba327c322` |
+| `naomi-linux-debian13-sources.tsv` | 16 KiB (binary-to-source map) | `0605288d52c0e21d90392268e90f243a9fdd376ac26507bce664975c50d3c31c` |
+| `naomi-linux-sbom.cdx.json` | 32 KiB (174 components) | `fd82ab43d92348bff919777d09ccd07404ad78a2f499f545276c0e50e4c6bf74` |
+| `naomi-linux-provenance.intoto.json` | 4.4 KiB (19 subjects) | `bc5b48f06b46218a9696c1a4e6c3e963d836fbddc35bc3a325df27677767a09c` |
 | `install.sh` | 41 KiB | `18f2710b577c792aac0017792e42494cf9c1394c0e2c3826ceb6d7cee91f1bf5` |
 | `fastboot-guard.sh` | 4.6 KiB | `9e135fcbb1d58cc90f13ae8fe51951cf69a5e52f1069e7cd60241b6097098e6e` |
 | `sign-release-manifest.py` | 5.2 KiB | `acafc08197d5983199e116504b0d21eb76fa24eff2a2874cabb2bff78804a72b` |
 | `naomi-linux-installed-packages.tsv` | 8.4 KiB (170 packages) | `836ed1007e94661bb47847c5c187e3060cc346ae1dd422459d55ffb30061725c` |
 
-All release assets are well under GitHub Releases' 2 GiB single-file limit and passed `scripts/verify-release.sh` (`RELEASE_VERIFY_OK`, 0 secret/privacy findings across all release files).
+All 21 release files (932.59 MiB total; largest file 533.5 MiB) are well under GitHub Releases' 2 GiB single-file limit and passed `scripts/verify-release.sh` (`RELEASE_VERIFY_OK`, 0 secret/privacy findings across all release files).
+
+> **Integrity vs. Publisher Authentication:** `avbtool verify_image` verifies the **unsigned AVB SHA-256 hash footer (`--algorithm NONE`, `Authentication Block: 0 bytes`)**, which checks image payload integrity only and provides **neither** cryptographic publisher authentication **nor** device-enforced Verified Boot. Offline publisher authentication (`release-manifest.json.sig` in `install.sh`) remains intentionally **fail-closed** until dedicated public-edition Ed25519 keys are enrolled.
 
 ---
 

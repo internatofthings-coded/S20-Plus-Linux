@@ -46,6 +46,23 @@ def scan_bytes(label: str, data: bytes, findings: list[str], archive_rel: str = 
 def scan_file(path: Path, findings: list[str]) -> None:
     if path.name in SKIP_SELF_NAMES:
         return
+    if path.name.endswith(".tar"):
+        # Uncompressed corresponding-source container (e.g., Debian 13 .dsc + .orig.tar.* archive):
+        # verify archive structure and scan metadata/text members without regex-scanning hundreds of MiB of compressed upstream tarballs.
+        try:
+            with tarfile.open(path, mode="r:") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    norm = m.name.lstrip("./")
+                    if norm.endswith((".dsc", ".txt", ".md", ".tsv", ".json", ".sh", ".py")) and m.size <= 4 * 1024 * 1024:
+                        f = tf.extractfile(m)
+                        if f is not None:
+                            scan_bytes(f"{path}!{norm}", f.read(), findings, archive_rel=norm)
+        except tarfile.TarError as exc:
+            findings.append(f"{path}: [tar_error] {exc}")
+        return
+
     try:
         raw = path.read_bytes()
     except OSError as exc:
