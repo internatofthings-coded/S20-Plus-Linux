@@ -1,6 +1,15 @@
 # Naomi Linux Public Edition — Blockers & Consolidated Administrator Requests
 
-All locally achievable phases (Phases A–F and local Phase G preparation) are **complete** as of 2026-12-08. The items below represent the only remaining administrator inputs and human-intervention gates before public publication and stable-release promotion.
+All locally achievable work for the frozen qualification candidate (`qualification-candidate-d3cd22d`) and the **early public source-only developer preview (`v0.1.0-alpha.1`)** is complete as of 2026-12-08.
+
+## 0. Immediate Gate for `v0.1.0-alpha.1` Source-Only Push
+- Provision GitHub credentials for `https://github.com/internatofthings-coded/S20-Plus-Linux.git` and grant explicit approval to push `main` and tag `v0.1.0-alpha.1` (**source only — do NOT attach prebuilt binaries from `release-out/`**).
+
+## 0b. Mandatory Post-Review Gates Before Any Prebuilt Binary Release
+1. Independent Codex/Daybreak security review (resuming after quota reset).
+2. Completion of recovery SSH installation mechanism using per-session host-generated ephemeral keys (never embedding static reusable SSH/attestation private keys in a public `recovery.img`).
+3. Complete GPL/LGPL corresponding-source archival alongside binaries (exact upstream `linux-6.12.119.tar.xz`, `ivoszbg/uniLoader@0bd1dd1`, matching Debian 13 `.dsc`/`.orig`/`.debian` sources for all 170 packages, plus `GPL-3.0-or-later` and `LGPL-2.1-or-later` texts).
+4. Dedicated public-edition production Ed25519 key enrollment & physical `SM-G985F` qualification (detailed below).
 
 ## 1. Consolidated Optional Reference Reconciliation (`/mnt/dev-storage/Naomi-Public/reference`)
 

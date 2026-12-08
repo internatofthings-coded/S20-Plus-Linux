@@ -1,6 +1,16 @@
 # Naomi Linux Public Edition — Development Progress
 
-Last updated: 2026-12-08 (Phases A–F complete locally; Phase G local commits ready; awaiting physical hardware & publication gates)
+Last updated: 2026-12-08 (Frozen qualification candidate tagged at `qualification-candidate-d3cd22d`; public source repo prepared for `v0.1.0-alpha.1` source-only developer preview, pending admin credentials & push approval)
+
+## 0. Publication Strategy Update (`v0.1.0-alpha.1` Developer Preview)
+- Preserved frozen qualification candidate at commit `d3cd22d` (annotated tag `qualification-candidate-d3cd22d`) and untouched local build/release artifacts in `build/` and `release-out/v0.1.0-public/`.
+- Prepared public source repository as **early public developer preview `v0.1.0-alpha.1` (source-only, experimental, physically unqualified, installer not ready for end users)**.
+- Added explicit disclosures across `README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/INSTALL.md`, `docs/KNOWN-LIMITATIONS.md`, and `docs/RELEASE-POLICY.md` covering:
+  - Experimental & physically unqualified status.
+  - Incomplete recovery SSH installation mechanism (`sshd` + public-safe ephemeral key injection pending).
+  - Outstanding independent Codex/Daybreak security review.
+  - Mandatory GPL/LGPL corresponding-source archival before any prebuilt binary publication.
+- Configured local remote `origin` (`https://github.com/internatofthings-coded/S20-Plus-Linux.git`) and annotated tag `v0.1.0-alpha.1`; **not pushed** (awaiting administrator credentials & explicit publication approval).
 
 ## 1. Completed Phases & Verified Evidence
 
